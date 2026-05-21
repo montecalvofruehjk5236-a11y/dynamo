@@ -159,10 +159,9 @@ sglang:
   - '!**/*.rst'
 
 trtllm:
-  - 'container/deps/trtllm/**'
+  - 'container/deps/requirements.trtllm.txt'
   - 'examples/backends/trtllm/**'
   - 'components/src/dynamo/trtllm/**'
-  - 'container/build_trtllm_wheel.sh'
   - 'container/templates/trtllm_*'
   - '!**/*.md'
   - '!**/*.rst'
