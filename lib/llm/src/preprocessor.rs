@@ -46,7 +46,7 @@ use crate::model_card::{ModelDeploymentCard, ModelInfo};
 use crate::preprocessor::media::MediaLoader;
 use crate::preprocessor::prompt::OAIChatLikeRequest;
 use crate::protocols::common::preprocessor::{
-    MultimodalData, MultimodalDataMap, PreprocessedRequestBuilder, RoutingHints,
+    MultimodalData, MultimodalDataMap, MultimodalUuidMap, PreprocessedRequestBuilder, RoutingHints,
 };
 use crate::protocols::common::timing::RequestTracker;
 use crate::tokenizers::Encoding;
@@ -631,7 +631,10 @@ impl OpenAIPreprocessor {
         formatted_prompt: Option<String>,
     ) -> Result<Vec<MmImageEntry>> {
         let mut media_map: MultimodalDataMap = HashMap::new();
-        let mut fetch_tasks: Vec<(String, &ChatCompletionRequestUserMessageContentPart)> =
+        let mut uuid_map: MultimodalUuidMap = HashMap::new();
+        // Per-modality slot index for inserting Decoded results back at the
+        // correct position alongside any UuidOnly slots seen earlier.
+        let mut fetch_tasks: Vec<(String, usize, &ChatCompletionRequestUserMessageContentPart)> =
             Vec::new();
         // Per-image (mm_hash, width, height) for the lightseek MM-routing path.
         // Accumulated in message order so we don't walk messages twice.
@@ -672,41 +675,69 @@ impl OpenAIPreprocessor {
                 _ => continue,
             };
             for content_part in content_parts.iter() {
-                if has_media_loader {
-                    let type_str = match content_part {
-                        ChatCompletionRequestUserMessageContentPart::ImageUrl(_) => "image_url",
-                        ChatCompletionRequestUserMessageContentPart::VideoUrl(_) => "video_url",
-                        ChatCompletionRequestUserMessageContentPart::AudioUrl(_) => "audio_url",
-                        _ => continue,
-                    };
-                    #[cfg(feature = "lightseek-mm")]
-                    if type_str == "image_url" {
-                        total_image_count += 1;
+                let (type_str, url, uuid) = match content_part {
+                    ChatCompletionRequestUserMessageContentPart::ImageUrl(p) => (
+                        "image_url",
+                        p.image_url.as_ref().and_then(|i| i.url.clone()),
+                        p.uuid.clone(),
+                    ),
+                    ChatCompletionRequestUserMessageContentPart::VideoUrl(p) => (
+                        "video_url",
+                        p.video_url.as_ref().and_then(|v| v.url.clone()),
+                        p.uuid.clone(),
+                    ),
+                    ChatCompletionRequestUserMessageContentPart::AudioUrl(p) => (
+                        "audio_url",
+                        p.audio_url.as_ref().and_then(|a| a.url.clone()),
+                        p.uuid.clone(),
+                    ),
+                    _ => continue,
+                };
+
+                let slot_idx = media_map.entry(type_str.to_string()).or_default().len();
+                uuid_map
+                    .entry(type_str.to_string())
+                    .or_default()
+                    .push(uuid.clone());
+
+                #[cfg(feature = "lightseek-mm")]
+                if type_str == "image_url" {
+                    total_image_count += 1;
+                }
+
+                match (url, uuid) {
+                    (Some(url_val), _) => {
+                        if has_media_loader {
+                            // Reserve the slot now (placeholder). Decoded result
+                            // is written back at the same index after fetch.
+                            media_map
+                                .entry(type_str.to_string())
+                                .or_default()
+                                .push(MultimodalData::Url(url_val.clone()));
+                            fetch_tasks.push((type_str.to_string(), slot_idx, content_part));
+                        } else {
+                            #[cfg(feature = "lightseek-mm")]
+                            if type_str == "image_url" {
+                                let mm_hash = Self::hash_image_url(url_val.as_str());
+                                url_passthrough_images.push((mm_hash, url_val.to_string()));
+                            }
+                            media_map
+                                .entry(type_str.to_string())
+                                .or_default()
+                                .push(MultimodalData::Url(url_val));
+                        }
                     }
-                    fetch_tasks.push((type_str.to_string(), content_part));
-                } else {
-                    let (type_str, url) = match content_part {
-                        ChatCompletionRequestUserMessageContentPart::ImageUrl(p) => {
-                            ("image_url", p.image_url.url.clone())
-                        }
-                        ChatCompletionRequestUserMessageContentPart::VideoUrl(p) => {
-                            ("video_url", p.video_url.url.clone())
-                        }
-                        ChatCompletionRequestUserMessageContentPart::AudioUrl(p) => {
-                            ("audio_url", p.audio_url.url.clone())
-                        }
-                        _ => continue,
-                    };
-                    #[cfg(feature = "lightseek-mm")]
-                    if type_str == "image_url" {
-                        total_image_count += 1;
-                        let mm_hash = Self::hash_image_url(url.as_str());
-                        url_passthrough_images.push((mm_hash, url.to_string()));
+                    (None, Some(uuid_val)) => {
+                        media_map
+                            .entry(type_str.to_string())
+                            .or_default()
+                            .push(MultimodalData::UuidOnly(uuid_val));
                     }
-                    media_map
-                        .entry(type_str.to_string())
-                        .or_default()
-                        .push(MultimodalData::Url(url));
+                    (None, None) => {
+                        bail!(
+                            "{type_str} part has neither `url` nor `uuid` — at least one is required"
+                        );
+                    }
                 }
             }
         }
@@ -715,12 +746,13 @@ impl OpenAIPreprocessor {
         if !fetch_tasks.is_empty() {
             let loader = self.media_loader.as_ref().unwrap();
             let media_io_kwargs = request.media_io_kwargs();
-            let results = futures::future::join_all(fetch_tasks.iter().map(|(_, content_part)| {
-                loader.fetch_and_decode_media_part(content_part, media_io_kwargs)
-            }))
-            .await;
+            let results =
+                futures::future::join_all(fetch_tasks.iter().map(|(_, _, content_part)| {
+                    loader.fetch_and_decode_media_part(content_part, media_io_kwargs)
+                }))
+                .await;
 
-            for ((type_str, _content_part), result) in
+            for ((type_str, slot_idx, _content_part), result) in
                 fetch_tasks.into_iter().zip(results.into_iter())
             {
                 // if one item fails, errors the whole request, other items will be cleaned up by Drop
@@ -736,7 +768,13 @@ impl OpenAIPreprocessor {
                         let w = shape[1] as u32;
                         let url_str = match _content_part {
                             ChatCompletionRequestUserMessageContentPart::ImageUrl(p) => {
-                                p.image_url.url.as_str()
+                                p.image_url
+                                    .as_ref()
+                                    .and_then(|i| i.url.as_ref())
+                                    .map(|u| u.as_str())
+                                    .expect(
+                                        "rdma image_url descriptor only originates from url-bearing ImageUrl content parts",
+                                    )
                             }
                             _ => unreachable!(
                                 "rdma image_url descriptor only originates from ImageUrl content parts"
@@ -774,10 +812,10 @@ impl OpenAIPreprocessor {
                     }
                 }
 
-                media_map
-                    .entry(type_str)
-                    .or_default()
-                    .push(MultimodalData::Decoded(rdma_descriptor));
+                let entry = media_map
+                    .get_mut(&type_str)
+                    .expect("modality must exist after fetch_task placeholder push");
+                entry[slot_idx] = MultimodalData::Decoded(rdma_descriptor);
             }
         }
 
@@ -841,6 +879,10 @@ impl OpenAIPreprocessor {
         if !media_map.is_empty() {
             builder.multi_modal_data(Some(media_map));
 
+            // Forward UUIDs to the worker only when at least one part carried a
+            // uuid; aligned by index with multi_modal_data entries.
+            let any_uuid = uuid_map.values().any(|v| v.iter().any(|u| u.is_some()));
+
             // Preserve original messages and formatted prompt in extra_args for multimodal
             // workers (e.g., TRT-LLM needs messages and the template-rendered prompt with
             // <image> placeholders for embedding-path / NIXL flows).
@@ -860,36 +902,56 @@ impl OpenAIPreprocessor {
                 extra_args["formatted_prompt"] = serde_json::Value::String(prompt.clone());
             }
 
-            // Forward routing-side mm_hashes as `multi_modal_uuids` so vLLM
-            // publishes KV events with the same key the router computes.
-            // The kv-router parses events via parse_mm_hash_from_extra_key
-            // (kv-router/src/zmq_wire/extra_keys.rs), which requires exactly
-            // 64 hex chars and reads u64 from the first 16. We pad u64 ->
-            // 16 hex chars + 48 zeros so the byte representation matches
-            // end-to-end without forcing frontend image decoding.
-            //
-            // Skip forwarding entirely if any image failed dim resolution —
-            // a shorter `mm_hashes` list would misalign with the image
-            // positions vLLM derives from `multi_modal_data`, and the
-            // backend would inject the wrong UUIDs onto the wrong images.
-            #[cfg(feature = "lightseek-mm")]
-            if !mm_image_entries.is_empty() && mm_image_entries.len() == total_image_count {
-                // 48 trailing zeros — paired with the {:016x} prefix this gives
-                // the 64-char hex string the kv-router's parse_mm_hash_from_extra_key
-                // expects (reads u64 from the first 16 chars).
-                const HEX_PAD: &str = "000000000000000000000000000000000000000000000000";
-                let hexes: Vec<serde_json::Value> = mm_image_entries
-                    .iter()
-                    .map(|e| serde_json::Value::String(format!("{:016x}{}", e.mm_hash, HEX_PAD)))
-                    .collect();
-                extra_args["mm_hashes"] = serde_json::Value::Array(hexes);
-            } else if !mm_image_entries.is_empty() {
-                tracing::warn!(
-                    target: "mm_routing",
-                    resolved = mm_image_entries.len(),
-                    expected = total_image_count,
-                    "lightseek: not all images resolved an MM-routing entry; skipping mm_hashes forwarding"
-                );
+            // Forward image uuids to the dynamo.vllm worker via the existing
+            // `extra_args["mm_hashes"]` transport. The worker (handlers.py)
+            // already pipes this list into vLLM's `multi_modal_uuids`. `null`
+            // entries are passed through for slots without a uuid.
+            if any_uuid {
+                if let Some(image_uuids) = uuid_map.get("image_url") {
+                    let image_hashes: Vec<serde_json::Value> = image_uuids
+                        .iter()
+                        .map(|u| match u {
+                            Some(uuid) => serde_json::Value::String(uuid.clone()),
+                            None => serde_json::Value::Null,
+                        })
+                        .collect();
+                    extra_args["mm_hashes"] = serde_json::Value::Array(image_hashes);
+                }
+                builder.multi_modal_uuids(Some(uuid_map));
+            } else {
+                // Forward routing-side mm_hashes as `multi_modal_uuids` so vLLM
+                // publishes KV events with the same key the router computes.
+                // The kv-router parses events via parse_mm_hash_from_extra_key
+                // (kv-router/src/zmq_wire/extra_keys.rs), which requires exactly
+                // 64 hex chars and reads u64 from the first 16. We pad u64 ->
+                // 16 hex chars + 48 zeros so the byte representation matches
+                // end-to-end without forcing frontend image decoding.
+                //
+                // Skip forwarding entirely if any image failed dim resolution —
+                // a shorter `mm_hashes` list would misalign with the image
+                // positions vLLM derives from `multi_modal_data`, and the
+                // backend would inject the wrong UUIDs onto the wrong images.
+                #[cfg(feature = "lightseek-mm")]
+                if !mm_image_entries.is_empty() && mm_image_entries.len() == total_image_count {
+                    // 48 trailing zeros — paired with the {:016x} prefix this gives
+                    // the 64-char hex string the kv-router's parse_mm_hash_from_extra_key
+                    // expects (reads u64 from the first 16 chars).
+                    const HEX_PAD: &str = "000000000000000000000000000000000000000000000000";
+                    let hexes: Vec<serde_json::Value> = mm_image_entries
+                        .iter()
+                        .map(|e| {
+                            serde_json::Value::String(format!("{:016x}{}", e.mm_hash, HEX_PAD))
+                        })
+                        .collect();
+                    extra_args["mm_hashes"] = serde_json::Value::Array(hexes);
+                } else if !mm_image_entries.is_empty() {
+                    tracing::warn!(
+                        target: "mm_routing",
+                        resolved = mm_image_entries.len(),
+                        expected = total_image_count,
+                        "lightseek: not all images resolved an MM-routing entry; skipping mm_hashes forwarding"
+                    );
+                }
             }
 
             builder.extra_args(Some(extra_args));
