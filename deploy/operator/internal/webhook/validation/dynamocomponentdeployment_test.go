@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -47,12 +48,31 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 				},
 				Spec: nvidiacomv1alpha1.DynamoComponentDeploymentSpec{
 					DynamoComponentDeploymentSharedSpec: nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec{
-						Replicas: &validReplicas,
+						Replicas:       &validReplicas,
+						RuntimeVersion: "1.1.0",
 					},
 					BackendFramework: "sglang",
 				},
 			},
-			wantErr: false,
+		},
+		{
+			name: "runtime version disagrees with image tag",
+			deployment: &nvidiacomv1alpha1.DynamoComponentDeployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-deployment",
+					Namespace: "default",
+				},
+				Spec: nvidiacomv1alpha1.DynamoComponentDeploymentSpec{
+					DynamoComponentDeploymentSharedSpec: nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec{
+						RuntimeVersion: "1.1.0",
+						ExtraPodSpec: &nvidiacomv1alpha1.ExtraPodSpec{
+							MainContainer: &corev1.Container{Image: "vllm-runtime:1.2.0"},
+						},
+					},
+				},
+			},
+			wantErr: true,
+			errMsg:  `spec.runtimeVersion has invalid value "1.1.0": runtime version "1.1.0" does not match image tag runtime version "1.2.0" derived from extraPodSpec.mainContainer.image "vllm-runtime:1.2.0"`,
 		},
 		{
 			name: "invalid replicas",

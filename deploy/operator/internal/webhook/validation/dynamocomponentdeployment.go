@@ -46,8 +46,6 @@ func (v *DynamoComponentDeploymentValidator) Validate(ctx context.Context) (admi
 	calculatedNamespace := v.deployment.GetDynamoNamespace()
 	sharedValidator := NewSharedSpecValidator(&v.deployment.Spec.DynamoComponentDeploymentSharedSpec, "spec", calculatedNamespace)
 
-	// DCD-specific validation would go here (currently none)
-
 	return sharedValidator.Validate(ctx)
 }
 

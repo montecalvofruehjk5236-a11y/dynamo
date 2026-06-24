@@ -329,6 +329,7 @@ func (v *DynamoGraphDeploymentValidator) validateReplicasChanges(old *nvidiacomv
 // validateService validates a single service configuration using SharedSpecValidator.
 // Returns warnings and error.
 func (v *DynamoGraphDeploymentValidator) validateService(ctx context.Context, serviceName string, service *nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec) (admission.Warnings, error) {
+	fieldPath := fmt.Sprintf("spec.services[%s]", serviceName)
 	// The inter-pod GMS layout (with or without failover) requires the Grove
 	// pathway: the weight-server pod, per-rank PCLQs, and DRA ResourceClaim
 	// templates are all wired at the PodCliqueScalingGroup level, which only
@@ -367,7 +368,6 @@ func (v *DynamoGraphDeploymentValidator) validateService(ctx context.Context, se
 	}
 
 	// Use SharedSpecValidator to validate service spec (which is a DynamoComponentDeploymentSharedSpec)
-	fieldPath := fmt.Sprintf("spec.services[%s]", serviceName)
 	calculatedNamespace := v.deployment.GetDynamoNamespaceForService(service)
 
 	var sharedValidator *SharedSpecValidator
