@@ -71,7 +71,15 @@ def _parse_dgdr_spec(config_arg: str) -> DynamoGraphDeploymentRequestSpec:
     Accepts a file path (JSON/YAML) or an inline JSON string.
     """
     path = Path(config_arg)
-    if path.is_file():
+    try:
+        is_file = path.is_file()
+    except OSError:
+        # A large inline JSON --config (e.g. a marshaled DGDR spec passed by the
+        # operator) can exceed the OS path-length limit, so is_file() raises
+        # OSError (ENAMETOOLONG) instead of returning False. Treat that as
+        # "not a path" and fall through to JSON parsing below.
+        is_file = False
+    if is_file:
         text = path.read_text()
         suffix = path.suffix.lower()
         if suffix in (".yaml", ".yml"):
@@ -95,6 +103,12 @@ def _parse_dgdr_spec(config_arg: str) -> DynamoGraphDeploymentRequestSpec:
 
 
 def _parse_args() -> tuple[DynamoGraphDeploymentRequestSpec, ProfilerOperationalConfig]:
+    """Parse profiler CLI arguments.
+
+    Returns the parsed DGDR spec (from ``--config``) and the operational
+    configuration (output directory, timeouts, interpolation granularities,
+    dry-run flag) used to drive profiling.
+    """
     parser = argparse.ArgumentParser(description="Dynamo Profiler")
     parser.add_argument(
         "--config",
@@ -146,6 +160,12 @@ def _parse_args() -> tuple[DynamoGraphDeploymentRequestSpec, ProfilerOperational
 
 
 def main() -> None:
+    """Profiler entry point.
+
+    Configures logging, parses CLI arguments, and runs SLA profiling. On
+    argument-parsing failure it writes a status file before exiting so the
+    container surfaces a useful failure reason.
+    """
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
