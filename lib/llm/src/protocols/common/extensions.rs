@@ -129,6 +129,11 @@ fn default_session_timeout() -> u64 {
 pub struct SessionControl {
     /// Unique session identifier. Present on every turn for sticky routing.
     pub session_id: String,
+    /// Optional parent session (agent-tree lineage). When present and parent
+    /// affinity is enabled, an unbound session's first request is placed on
+    /// the worker currently bound to the parent session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
     /// Lifecycle action: `"open"`, `"bind"`, or `"close"`. Omit on intermediate turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<SessionAction>,

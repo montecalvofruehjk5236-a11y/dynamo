@@ -65,7 +65,25 @@ impl StickySessionCoordinator {
         phase: RequestPhase,
     ) -> Option<WorkerWithDpRank> {
         let session_id = sticky_session_id_for_phase(request, phase)?;
-        self.router.peek_session(session_id)
+        if let Some(worker) = self.router.peek_session(session_id) {
+            return Some(worker);
+        }
+        // Opt-in parent affinity: place an unbound session's first request on
+        // the worker bound to its parent session, so subagents co-locate with
+        // the prefix they share. The session binds its own id on route, so
+        // this only influences initial placement.
+        if !parent_affinity_enabled() {
+            return None;
+        }
+        let parent_id = parent_session_id_for_phase(request, phase)?;
+        let worker = self.router.peek_session(parent_id)?;
+        tracing::debug!(
+            %session_id,
+            %parent_id,
+            worker_id = worker.worker_id,
+            "Placing unbound session via parent affinity"
+        );
+        Some(worker)
     }
 
     pub fn refresh_worker_for_phase(&self, request: &PreprocessedRequest, phase: RequestPhase) {
@@ -221,6 +239,26 @@ pub(crate) fn sticky_allowed_for_phase(
             routing.backend_instance_id.is_none() && routing.dp_rank.is_none()
         }
     }
+}
+
+fn parent_affinity_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("DYN_ROUTER_PARENT_AFFINITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+fn parent_session_id_for_phase(request: &PreprocessedRequest, phase: RequestPhase) -> Option<&str> {
+    let routing = request.routing.as_ref()?;
+    if !sticky_allowed_for_phase(phase, Some(routing)) {
+        return None;
+    }
+    routing
+        .session_control
+        .as_ref()
+        .and_then(|sc| sc.parent_session_id.as_deref())
 }
 
 fn sticky_session_id_for_phase(request: &PreprocessedRequest, phase: RequestPhase) -> Option<&str> {
