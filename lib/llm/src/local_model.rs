@@ -377,6 +377,14 @@ impl LocalModelBuilder {
         // path of the downloaded model.
         if let Some(source_path) = self.source_path.take() {
             card.set_source_path(source_path);
+            // If model_path is an HF snapshot, record the commit SHA so the
+            // frontend can pin to the same revision when resolving hf:// URIs
+            let src = card.source_path().to_string();
+            if !src.starts_with('/') {
+                // bare repo name like "Qwen/Qwen3-0.6B" — this is an HF model
+                let repo: String = src.splitn(3, '/').take(2).collect::<Vec<_>>().join("/");
+                card.set_hf_commit_sha(&repo, &model_path);
+            }
         }
         // The served model name defaults to the full model path.
         // This matches what vllm and sglang do.

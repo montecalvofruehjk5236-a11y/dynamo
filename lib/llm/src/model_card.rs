@@ -806,6 +806,10 @@ pub struct ModelDeploymentCard {
     /// Model information
     pub model_info: Option<ModelInfoType>,
 
+    /// HF Commit SHA
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hf_commit_sha: Option<std::collections::HashMap<String, String>>,
+
     /// Tokenizer configuration
     pub tokenizer: Option<TokenizerKind>,
 
@@ -1272,6 +1276,14 @@ impl ModelDeploymentCard {
         self.source_path = Some(source_path.display().to_string());
     }
 
+    pub(crate) fn set_hf_commit_sha(&mut self, repo: &str, snapshot_path: &Path) {
+        if let Some(sha) = snapshot_path.file_name().and_then(|n| n.to_str()) {
+            self.hf_commit_sha
+                .get_or_insert_with(std::collections::HashMap::new)
+                .insert(repo.to_string(), sha.to_string());
+        }
+    }
+
     /// Allow user to override the name we register this model under.
     /// Corresponds to vllm's `--served-model-name`.
     pub fn set_name(&mut self, name: &str) {
@@ -1387,9 +1399,20 @@ impl ModelDeploymentCard {
                 let (repo, _) = parse_hf_uri(uri)?;
                 if let std::collections::hash_map::Entry::Vacant(e) = hf_snapshots.entry(repo) {
                     let repo_name = e.key().clone();
-                    let snap = crate::hub::from_hf(&repo_name, /* ignore_weights = */ true)
+                    let snap = if let Some(sha) =
+                        self.hf_commit_sha.as_ref().and_then(|m| m.get(&repo_name))
+                    {
+                        crate::hub::from_hf_at_revision(
+                            &repo_name, sha, /* ignore_weights =*/ true,
+                        )
                         .await
-                        .with_context(|| format!("hub::from_hf({repo_name})"))?;
+                        .with_context(|| format!("hub::from_hf_at_revision({repo_name}, {sha})"))?
+                    } else {
+                        crate::hub::from_hf(&repo_name, /* ignore_weights = */ true)
+                            .await
+                            .with_context(|| format!("hub::from_hf({repo_name})"))?
+                    };
+
                     e.insert(snap);
                 }
             }
@@ -1614,6 +1637,7 @@ impl ModelDeploymentCard {
             display_name,
             source_path: None,
             model_info,
+            hf_commit_sha: None,
             tokenizer,
             gen_config,
             prompt_formatter,
@@ -2244,6 +2268,24 @@ mod tests {
         dynamo_runtime::logging::init();
         let path = "tests/data/sample-models/NVIDIA-Nemotron-Nano-12B-v2-Base/config.json";
         let _ = HFConfig::from_json_file(path).unwrap();
+    }
+
+    #[test]
+    fn test_set_hf_commit_sha_extracts_from_snapshot_path() {
+        let mut card = ModelDeploymentCard::default();
+        let snapshot = PathBuf::from(
+            "/cache/huggingface/hub/models--Qwen
+  --Qwen3-0.6B/snapshots/abc123def456",
+        );
+        card.set_hf_commit_sha("Qwen/Qwen3-0.6B", &snapshot);
+        assert_eq!(
+            card.hf_commit_sha
+                .as_ref()
+                .unwrap()
+                .get("Qwen/Qwen3-0.6B")
+                .map(String::as_str),
+            Some("abc123def456")
+        );
     }
 
     /// Qwen3.5 models have text_config.eos_token_id = 248044 (<|endoftext|>) but the
