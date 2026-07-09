@@ -115,11 +115,11 @@ spec:
         - name: ENDPOINT
           value: trtllm-disagg-multinode-frontend:8000
         - name: CONCURRENCY_PER_GPU
-          value: "30"
+          value: "205"
         - name: DEPLOYMENT_GPU_COUNT
-          value: "36"
+          value: "40"
         - name: ISL
-          value: "1024"
+          value: "8192"
         - name: OSL
           value: "1024"
         - name: DEPLOYMENT_MODE
