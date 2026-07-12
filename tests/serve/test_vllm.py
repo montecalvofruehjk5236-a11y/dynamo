@@ -160,6 +160,38 @@ vllm_configs = {
             metric_payload_default(min_num_requests=6, backend="vllm"),
         ],
     ),
+    # Speculative decoding: Llama-3.1-8B main model with an EAGLE3 draft model
+    # (see launch/agg_spec_decoding.sh). The base model is gated on HF, so this
+    # needs HF_TOKEN set and only runs where the token + VRAM are available.
+    # Temporarily pre_merge to validate the fix in PR CI; flip to nightly once green.
+    "aggregated_spec_decoding": VLLMConfig(
+        name="aggregated_spec_decoding",
+        directory=vllm_dir,
+        script_name="agg_spec_decoding.sh",
+        marks=[
+            pytest.mark.gpu_1,
+            # No profiled_vram_gib: the base model is gated on HF, so it can't be
+            # profiled locally without a token. Not guessed — runs in the
+            # sequential GPU stage; profile the real peak in a CI env that has
+            # meta-llama access.
+            pytest.mark.timeout(900),
+            # Temporarily pre_merge to validate in PR CI; will flip to nightly once green.
+            pytest.mark.pre_merge,
+        ],
+        model="meta-llama/Meta-Llama-3.1-8B-Instruct",
+        # 8B weights leave little KV room on the 24 GiB gpu_1 lane; cap context (payloads are tiny).
+        script_args=["--max-model-len", "4096"],
+        request_payloads=[
+            chat_payload_default(),
+            chat_payload(
+                "What is the capital of France? Answer in one word.",
+                repeat_count=1,
+                expected_response=["Paris"],
+                temperature=0.0,
+                max_tokens=16,
+            ),
+        ],
+    ),
     "aggregated_unified": VLLMConfig(
         name="aggregated_unified",
         directory=vllm_dir,
