@@ -1495,3 +1495,38 @@ def test_get_model_name_agg_worker_via_component_name(
         decode_component_name="VllmWorker",
     )
     assert model_name == "agg-model"
+
+
+def test_get_component_candidates_cover_both_agg_naming_conventions():
+    """vLLM agg recipes are split between two worker names: agg_failover /
+    agg_gms (and profiler-generated DGDs) use ``VllmWorker`` while agg /
+    agg_router / agg_kvbm use ``VllmDecodeWorker``. The ordered candidate
+    list must resolve both shapes."""
+    for worker_name in ("VllmWorker", "VllmDecodeWorker"):
+        deployment = _deployment(
+            _component("Frontend", "frontend", replicas=1),
+            _component(worker_name, "worker", replicas=2),
+        )
+        service = get_component_from_type_or_name(
+            deployment,
+            SubComponentType.DECODE,
+            component_name=("VllmWorker", "VllmDecodeWorker"),
+        )
+        assert service.name == worker_name
+
+
+def test_get_gpu_counts_agg_worker_via_component_name(
+    kubernetes_connector, mock_kube_api
+):
+    deployment = _deployment(
+        _component("Frontend", "frontend", replicas=1),
+        _component("VllmWorker", "worker", replicas=2, gpu=4),
+    )
+    mock_kube_api.get_graph_deployment.return_value = deployment
+
+    prefill, decode = kubernetes_connector.get_gpu_counts(
+        require_prefill=False,
+        require_decode=True,
+        decode_component_name=("VllmWorker", "VllmDecodeWorker"),
+    )
+    assert (prefill, decode) == (0, 4)

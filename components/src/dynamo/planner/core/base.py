@@ -302,18 +302,20 @@ class NativePlannerBase:
             await self.connector._async_init()
 
         defaults = WORKER_COMPONENT_NAMES.get(self.config.backend)
+        prefill_component_name = (
+            defaults.prefill_worker_k8s_name
+            if self.require_prefill and defaults
+            else None
+        )
+        decode_component_name = (
+            self._decode_worker_k8s_name(defaults)
+            if self.require_decode and defaults
+            else None
+        )
         logger.info("Validating deployment...")
         await self.connector.validate_deployment(
-            prefill_component_name=(
-                defaults.prefill_worker_k8s_name
-                if self.require_prefill and defaults
-                else None
-            ),
-            decode_component_name=(
-                self._decode_worker_k8s_name(defaults)
-                if self.require_decode and defaults
-                else None
-            ),
+            prefill_component_name=prefill_component_name,
+            decode_component_name=decode_component_name,
             require_prefill=self.require_prefill,
             require_decode=self.require_decode,
         )
@@ -323,6 +325,8 @@ class NativePlannerBase:
             self.connector,
             require_prefill=self.require_prefill,
             require_decode=self.require_decode,
+            prefill_component_name=prefill_component_name,
+            decode_component_name=decode_component_name,
         )
         await self.connector.wait_for_deployment_ready(include_planner=False)
         await self._refresh_runtime_namespace()
@@ -367,22 +371,24 @@ class NativePlannerBase:
             except Exception as e:
                 logger.error(f"Failed to start live dashboard: {e}")
 
-    def _decode_worker_k8s_name(self, defaults) -> Optional[str]:
+    def _decode_worker_k8s_name(self, defaults) -> Optional[Union[str, tuple]]:
         """Explicit-name fallback for decode-role resolution.
 
         Aggregated (mode=agg) DGDs declare a single worker labelled
-        ``type: worker`` -- it never matches the DECODE role by type, and it
-        is named ``agg_worker_k8s_name`` (e.g. ``VllmWorker``), not
-        ``decode_worker_k8s_name`` (``VllmDecodeWorker``).  Fall back to the
-        decode name for backends that don't define an agg name.
+        ``type: worker``, which never matches the DECODE role by type, and
+        the recipes name it inconsistently: ``agg_worker_k8s_name``
+        (``VllmWorker`` in agg_failover/agg_gms and profiler-generated DGDs)
+        or ``decode_worker_k8s_name`` (``VllmDecodeWorker`` in agg/agg_router;
+        SGLang/TRT-LLM agg recipes use their decode names throughout).  Return
+        both as ordered candidates for the explicit-name resolution path.
         """
         if defaults is None:
             return None
         if self.config.mode == "agg":
-            return (
-                getattr(defaults, "agg_worker_k8s_name", None)
-                or defaults.decode_worker_k8s_name
-            )
+            agg_name = getattr(defaults, "agg_worker_k8s_name", None)
+            if agg_name and agg_name != defaults.decode_worker_k8s_name:
+                return (agg_name, defaults.decode_worker_k8s_name)
+            return defaults.decode_worker_k8s_name
         return defaults.decode_worker_k8s_name
 
     async def _init_worker_info(self) -> None:

@@ -4,7 +4,7 @@
 import json
 import logging
 import os
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Sequence, Union
 
 from dynamo._core import VirtualConnectorCoordinator
 from dynamo.planner.config.defaults import SubComponentType, TargetReplica
@@ -113,7 +113,7 @@ class VirtualConnector(PlannerConnector):
         self,
         sub_component_type: SubComponentType,
         backend: str = "vllm",
-        component_name: Optional[str] = None,
+        component_name: Optional[Union[str, Sequence[str]]] = None,
     ) -> WorkerInfo:
         """Populate WorkerInfo from discovery-sourced MDCs, with defaults fallback.
 

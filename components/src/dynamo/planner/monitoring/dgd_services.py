@@ -15,7 +15,7 @@
 
 import logging
 import shlex
-from typing import Optional
+from typing import Optional, Sequence, Union
 
 from pydantic import BaseModel
 
@@ -185,10 +185,16 @@ class Service(BaseModel):
 def get_component_from_type_or_name(
     deployment: dict,
     component_type: SubComponentType,
-    component_name: Optional[str] = None,
+    component_name: Optional[Union[str, Sequence[str]]] = None,
 ) -> Service:
     """
     Get the current replicas for a component in a graph deployment
+
+    ``component_name`` may be a single explicit component name or a sequence
+    of candidate names tried in order (used for aggregated DGDs, whose single
+    ``type: worker`` component never matches a role by type and is named
+    inconsistently across recipes -- e.g. the vLLM agg examples use both
+    ``VllmWorker`` and ``VllmDecodeWorker``).
 
     Returns: Service object
 
@@ -210,12 +216,19 @@ def get_component_from_type_or_name(
         component_names = [name for name, _ in matching_components]
         raise DuplicateSubComponentError(component_type.value, component_names)
 
-    if not matching_components and component_name in components:
-        component = components[component_name]
-        if not _can_use_explicit_component_name(component, component_type):
-            raise SubComponentNotFoundError(component_type.value)
-        matching_components.append((component_name, component))
-    elif not matching_components:
+    if not matching_components and component_name is not None:
+        candidates = (
+            [component_name] if isinstance(component_name, str) else component_name
+        )
+        for candidate in candidates:
+            if candidate in components:
+                component = components[candidate]
+                if not _can_use_explicit_component_name(component, component_type):
+                    raise SubComponentNotFoundError(component_type.value)
+                matching_components.append((candidate, component))
+                break
+
+    if not matching_components:
         raise SubComponentNotFoundError(component_type.value)
 
     name, component = matching_components[0]

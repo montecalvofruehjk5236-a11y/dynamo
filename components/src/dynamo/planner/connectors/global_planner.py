@@ -6,7 +6,7 @@
 import logging
 import os
 import time
-from typing import Optional
+from typing import Optional, Sequence, Union
 
 from kubernetes.client import ApiException
 from kubernetes.config.config_exception import ConfigException
@@ -317,7 +317,7 @@ class GlobalPlannerConnector(PlannerConnector):
         self,
         sub_component_type: SubComponentType,
         backend: str = "vllm",
-        component_name: Optional[str] = None,
+        component_name: Optional[Union[str, Sequence[str]]] = None,
     ) -> WorkerInfo:
         """Resolve per-worker capabilities from the pool's own MDC/DGD.
 
