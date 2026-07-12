@@ -471,7 +471,9 @@ def test_connector_get_worker_info_delegates_to_local_k8s(connector_runtime):
     info = c.get_worker_info(SubComponentType.PREFILL, backend="vllm")
     assert info.context_length == 32768
     assert info.max_kv_tokens == 16000
-    fake_local.get_worker_info.assert_called_once_with(SubComponentType.PREFILL, "vllm")
+    fake_local.get_worker_info.assert_called_once_with(
+        SubComponentType.PREFILL, "vllm", component_name=None
+    )
 
     # get_model_name should prefer the init-time value and not call the
     # local connector when one was provided.

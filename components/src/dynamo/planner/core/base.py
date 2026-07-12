@@ -310,7 +310,7 @@ class NativePlannerBase:
                 else None
             ),
             decode_component_name=(
-                defaults.decode_worker_k8s_name
+                self._decode_worker_k8s_name(defaults)
                 if self.require_decode and defaults
                 else None
             ),
@@ -367,6 +367,24 @@ class NativePlannerBase:
             except Exception as e:
                 logger.error(f"Failed to start live dashboard: {e}")
 
+    def _decode_worker_k8s_name(self, defaults) -> Optional[str]:
+        """Explicit-name fallback for decode-role resolution.
+
+        Aggregated (mode=agg) DGDs declare a single worker labelled
+        ``type: worker`` -- it never matches the DECODE role by type, and it
+        is named ``agg_worker_k8s_name`` (e.g. ``VllmWorker``), not
+        ``decode_worker_k8s_name`` (``VllmDecodeWorker``).  Fall back to the
+        decode name for backends that don't define an agg name.
+        """
+        if defaults is None:
+            return None
+        if self.config.mode == "agg":
+            return (
+                getattr(defaults, "agg_worker_k8s_name", None)
+                or defaults.decode_worker_k8s_name
+            )
+        return defaults.decode_worker_k8s_name
+
     async def _init_worker_info(self) -> None:
         connector = getattr(self, "connector", None)
         self.prefill_worker_info, self.decode_worker_info = resolve_worker_info(
@@ -376,6 +394,9 @@ class NativePlannerBase:
             connector=connector,
             config_model_name=getattr(self.config, "model_name", ""),
             no_operation=False,
+            decode_component_name=self._decode_worker_k8s_name(
+                WORKER_COMPONENT_NAMES.get(self.config.backend)
+            ),
         )
         self.model_name = (
             self.decode_worker_info.model_name or self.prefill_worker_info.model_name
@@ -492,7 +513,17 @@ class NativePlannerBase:
             if worker_info.max_num_batched_tokens is not None:
                 continue
             try:
-                fresh = self.connector.get_worker_info(sub_type, self.config.backend)
+                fresh = self.connector.get_worker_info(
+                    sub_type,
+                    self.config.backend,
+                    component_name=(
+                        self._decode_worker_k8s_name(
+                            WORKER_COMPONENT_NAMES.get(self.config.backend)
+                        )
+                        if sub_type == SubComponentType.DECODE
+                        else None
+                    ),
+                )
             except Exception as e:
                 logger.debug(
                     f"get_worker_info refresh for {sub_type.value} failed: {e}"
@@ -978,9 +1009,11 @@ class NativePlannerBase:
         # independently-scheduled PREDICT plugin).
         self._set_if_observed(
             pm.predicted_requests_per_second,
-            diag.predicted_num_req / interval
-            if diag.predicted_num_req is not None and interval > 0
-            else None,
+            (
+                diag.predicted_num_req / interval
+                if diag.predicted_num_req is not None and interval > 0
+                else None
+            ),
         )
         self._set_if_observed(pm.predicted_input_sequence_tokens, diag.predicted_isl)
         self._set_if_observed(pm.predicted_output_sequence_tokens, diag.predicted_osl)

@@ -113,8 +113,13 @@ class VirtualConnector(PlannerConnector):
         self,
         sub_component_type: SubComponentType,
         backend: str = "vllm",
+        component_name: Optional[str] = None,
     ) -> WorkerInfo:
         """Populate WorkerInfo from discovery-sourced MDCs, with defaults fallback.
+
+        ``component_name`` is accepted for signature parity with the
+        KubernetesConnector (explicit DGD name fallback); the virtual
+        connector has no DGD, so it is unused here.
 
         Called by ``resolve_worker_info`` (once, at init) and by the tick-loop
         refresh (once cards are available in discovery).
