@@ -640,6 +640,21 @@ impl Model {
         result
     }
 
+    /// Per-model frontend admission concurrency override supplied at model
+    /// registration (on the MDC), used ahead of the frontend-global
+    /// `--rejection-frontend-request-concurrency-limit`. The first WorkerSet
+    /// carrying one wins. Zero is out of contract (registration validates
+    /// >= 1) and is treated as absent so it cannot reject all traffic.
+    pub fn request_concurrency_limit_override(&self) -> Option<u64> {
+        self.worker_sets.iter().find_map(|entry| {
+            entry
+                .value()
+                .card()
+                .rejection_frontend_request_concurrency_limit
+                .filter(|&limit| limit > 0)
+        })
+    }
+
     /// Total worker count across all WorkerSets.
     pub fn total_workers(&self) -> usize {
         self.worker_sets

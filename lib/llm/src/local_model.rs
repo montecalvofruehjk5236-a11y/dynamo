@@ -16,7 +16,7 @@ use modelexpress_common::providers::{HuggingFaceProvider, ModelProviderTrait as 
 
 use crate::common::checked_file::CheckedFile;
 use crate::entrypoint::RouterConfig;
-use crate::frontend_config::{FrontendApiConfig, MetricsConfig};
+use crate::frontend_config::{AdmissionGateConfig, FrontendApiConfig, MetricsConfig};
 use crate::model_card::{ModelDeploymentCard, is_weight_file};
 use crate::model_type::{ModelInput, ModelType};
 use crate::preprocessor::media::{MediaDecoder, MediaFetcher};
@@ -67,6 +67,8 @@ pub struct LocalModelBuilder {
     http_metrics_port: Option<u16>,
     metrics_config: MetricsConfig,
     frontend_api_config: FrontendApiConfig,
+    admission_gate_config: AdmissionGateConfig,
+    rejection_frontend_request_concurrency_limit: Option<u64>,
     tls_cert_path: Option<PathBuf>,
     tls_key_path: Option<PathBuf>,
     migration_limit: u32,
@@ -92,6 +94,8 @@ impl Default for LocalModelBuilder {
             http_metrics_port: None,
             metrics_config: Default::default(),
             frontend_api_config: Default::default(),
+            admission_gate_config: Default::default(),
+            rejection_frontend_request_concurrency_limit: Default::default(),
             tls_cert_path: Default::default(),
             tls_key_path: Default::default(),
             model_path: Default::default(),
@@ -174,6 +178,23 @@ impl LocalModelBuilder {
 
     pub fn frontend_api_config(&mut self, frontend_api_config: FrontendApiConfig) -> &mut Self {
         self.frontend_api_config = frontend_api_config;
+        self
+    }
+
+    pub fn admission_gate_config(
+        &mut self,
+        admission_gate_config: AdmissionGateConfig,
+    ) -> &mut Self {
+        self.admission_gate_config = admission_gate_config;
+        self
+    }
+
+    /// Per-model frontend admission concurrency override carried on the MDC.
+    pub fn rejection_frontend_request_concurrency_limit(
+        &mut self,
+        limit: Option<u64>,
+    ) -> &mut Self {
+        self.rejection_frontend_request_concurrency_limit = limit;
         self
     }
 
@@ -338,6 +359,8 @@ impl LocalModelBuilder {
             card.media_decoder = self.media_decoder.clone();
             card.media_fetcher = self.media_fetcher.clone();
             card.router_config = self.router_config.clone();
+            card.rejection_frontend_request_concurrency_limit =
+                self.rejection_frontend_request_concurrency_limit;
 
             return Ok(LocalModel {
                 card,
@@ -349,6 +372,7 @@ impl LocalModelBuilder {
                 http_metrics_port: self.http_metrics_port,
                 metrics_config: self.metrics_config.clone(),
                 frontend_api_config: self.frontend_api_config.clone(),
+                admission_gate_config: self.admission_gate_config.clone(),
                 tls_cert_path: self.tls_cert_path.take(),
                 tls_key_path: self.tls_key_path.take(),
                 router_config: self.router_config.take().unwrap_or_default(),
@@ -391,6 +415,8 @@ impl LocalModelBuilder {
         card.media_decoder = self.media_decoder.clone();
         card.media_fetcher = self.media_fetcher.clone();
         card.router_config = self.router_config.clone();
+        card.rejection_frontend_request_concurrency_limit =
+            self.rejection_frontend_request_concurrency_limit;
 
         Ok(LocalModel {
             card,
@@ -402,6 +428,7 @@ impl LocalModelBuilder {
             http_metrics_port: self.http_metrics_port,
             metrics_config: self.metrics_config.clone(),
             frontend_api_config: self.frontend_api_config.clone(),
+            admission_gate_config: self.admission_gate_config.clone(),
             tls_cert_path: self.tls_cert_path.take(),
             tls_key_path: self.tls_key_path.take(),
             router_config: self.router_config.take().unwrap_or_default(),
@@ -426,6 +453,7 @@ pub struct LocalModel {
     http_metrics_port: Option<u16>,
     metrics_config: MetricsConfig,
     frontend_api_config: FrontendApiConfig,
+    admission_gate_config: AdmissionGateConfig,
     tls_cert_path: Option<PathBuf>,
     tls_key_path: Option<PathBuf>,
     router_config: RouterConfig,
@@ -492,6 +520,10 @@ impl LocalModel {
 
     pub fn frontend_api_config(&self) -> &FrontendApiConfig {
         &self.frontend_api_config
+    }
+
+    pub fn admission_gate_config(&self) -> &AdmissionGateConfig {
+        &self.admission_gate_config
     }
 
     pub fn enable_anthropic_api(&self) -> bool {
