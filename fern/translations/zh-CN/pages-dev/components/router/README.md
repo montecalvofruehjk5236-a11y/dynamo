@@ -8,13 +8,33 @@ Dynamo KV Router 通过评估不同 worker 上的计算成本来智能地路由�
 
 ## 快速开始
 
-我们可以通过 Dynamo frontend 使用 KV Router：
+事件驱动的 KV 路由需要同时配置 frontend 和参与 KV 路由的后端 worker：
 
-```bash
-python -m dynamo.frontend --router-mode kv --http-port 8000
-```
+1. 启动 frontend 并启用 KV router：
 
-对于 Kubernetes，请在 Frontend service 上设置 `DYN_ROUTER_MODE=kv`。对于事件驱动的 KV 状态，请使用 [Router Operations](../../../../../../docs/components/router/router-operations.md#additional-notes) 中描述的后端专用 flag，配置 backend worker 发布 KV cache 事件。仅当你希望使用近似的 cache 状态预测时，才使用 `--no-router-kv-events`。
+   ```bash
+   python -m dynamo.frontend --router-mode kv --http-port 8000
+   ```
+
+2. 使用相应后端的配置启用 KV 事件发布。
+
+   对于 vLLM，请将 `--kv-events-config` 传递给每个 aggregated worker 或 disaggregated prefill worker：
+
+   ```bash
+   python -m dynamo.vllm --model Qwen/Qwen3-0.6B \
+     --kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20080","enable_kv_cache_events":true}'
+   ```
+
+   对于 SGLang，请将 `--kv-events-config` 传递给每个 aggregated worker。在 disaggregated 部署中，请将其传递给 prefill 和 decode worker：
+
+   ```bash
+   python -m dynamo.sglang --model-path Qwen/Qwen3-0.6B \
+     --kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557"}'
+   ```
+
+不要将 `--kv-events-config` 传递给 vLLM 的 decode-only worker。对于共享网络命名空间的 worker，请使用唯一的 ZMQ 端点端口。对于 TensorRT-LLM，请传递 `--publish-kv-events`。[vLLM](../../../../../../docs/backends/vllm/vllm-reference-guide.md#kv-event-publication-for-kv-routing) 和 [SGLang](../../../../../../docs/backends/sglang/sglang-reference-guide.md#kv-events) 参考指南记录了后端默认值、各 worker 角色的行为和调优方法。
+
+对于 Kubernetes，请在 Frontend service 上设置 `DYN_ROUTER_MODE=kv`，并按照上述说明将后端事件参数添加到相应的 vLLM 或 SGLang worker。对于不使用 worker 事件的近似路由，请省略后端事件参数，并在 frontend 上设置 `--no-router-kv-events` 或 `DYN_ROUTER_USE_KV_EVENTS=false`。
 
 | 参数 | 默认值 | 描述 |
 |----------|---------|-------------|
@@ -22,10 +42,14 @@ python -m dynamo.frontend --router-mode kv --http-port 8000
 | `--load-aware` | disabled | 使用 KV 活动负载路由，不使用 cache 复用信号；在 frontend 上隐含启用 `--router-mode kv` |
 | `--router-kv-overlap-score-credit` | `1.0` | 设备本地 prefix 重叠的 credit 乘数，范围从 0.0 到 1.0 |
 | `--router-prefill-load-scale` | `1.0` | 在加入 decode block 之前，对调整后的 prompt 侧 prefill 负载进行缩放 |
-| `--router-kv-events` / `--no-router-kv-events` | `--router-kv-events` | 消费 worker KV 事件，或在没有事件时回退到近似路由 |
+| `--router-kv-events` / `--no-router-kv-events` | `--router-kv-events` | 消费 worker KV 事件；使用 `--no-router-kv-events` 可显式切换到近似路由 |
 | `--router-queue-threshold` | disabled | 背压队列阈值；设置数值后启用队列，`nvext.agent_hints.priority` 会对等待中的请求重新排序 |
 | `--router-queue-policy` | `fcfs` | 队列调度策略：`fcfs`（尾部 TTFT）、`wspt`（平均 TTFT）或 `lcfs`（仅用于比较的反向排序） |
 | `--no-router-track-prefill-tokens` | disabled | 在 router 负载统计中忽略 prompt 侧 prefill token；适用于仅 decode 的路由路径 |
+
+> [!IMPORTANT]
+> 在默认的 `--router-kv-events` 设置下，如果 worker 不发布事件，router 会保持事件驱动模式，但无法获得真实的 cache 状态；router 不会自动切换到近似预测。请按上文配置后端对应的事件发布参数。
+> 如果 worker 不发布事件，请使用 `--no-router-kv-events` 启用近似 cache 预测，或使用 `--load-aware` 仅按负载路由。
 
 ### 独立 Router
 
