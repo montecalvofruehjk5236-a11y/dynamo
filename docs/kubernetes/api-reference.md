@@ -3456,15 +3456,15 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `restricted` _string_ | Restricted enables namespace-restricted mode for development and testing.<br />Namespace-restricted mode is not supported for production. |  |  |
-| `scope` _[NamespaceScopeConfiguration](#namespacescopeconfiguration)_ | Scope configures the namespace ownership claim in namespace-restricted mode. |  |  |
+| `restricted` _string_ | DEVELOPMENT AND TESTING ONLY: Restricted enables namespace-restricted reconciliation.<br />This mode is not supported for production. |  |  |
+| `scope` _[NamespaceScopeConfiguration](#namespacescopeconfiguration)_ | DEVELOPMENT AND TESTING ONLY: Scope configures the reconciliation ownership claim used in namespace-restricted mode. |  |  |
 
 
 #### NamespaceScopeConfiguration
 
 
 
-NamespaceScopeConfiguration configures the development/test namespace ownership claim.
+NamespaceScopeConfiguration configures development/test-only namespace ownership. It is not supported for production.
 
 
 
@@ -3473,8 +3473,8 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `leaseDuration` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta)_ | LeaseDuration is the duration of namespace scope marker lease before expiration | 30s |  |
-| `leaseRenewInterval` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta)_ | LeaseRenewInterval is the interval for renewing namespace scope marker lease | 10s |  |
+| `leaseDuration` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta)_ | DEVELOPMENT AND TESTING ONLY: LeaseDuration is the duration of the reconciliation ownership lease before expiration. | 30s |  |
+| `leaseRenewInterval` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta)_ | DEVELOPMENT AND TESTING ONLY: LeaseRenewInterval is the interval for renewing the reconciliation ownership lease. | 10s |  |
 
 
 #### OperatorConfiguration

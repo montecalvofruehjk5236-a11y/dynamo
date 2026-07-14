@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -71,6 +72,9 @@ func TestLeaseManager_CreateOrUpdateLease(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			const admissionGatesJSON = `{"grove":false}`
+			const operatorPrincipal = "system:serviceaccount:test-ns:dynamo-operator"
+
 			// Create fake client with or without existing lease
 			var client *fake.Clientset
 			if tt.existingLease != nil {
@@ -88,6 +92,9 @@ func TestLeaseManager_CreateOrUpdateLease(t *testing.T) {
 				holderIdentity:  "namespace-restricted-operator-" + tt.operatorVersion,
 				operatorVersion: tt.operatorVersion,
 				stopCh:          make(chan struct{}),
+
+				admissionGatesJSON: admissionGatesJSON,
+				operatorPrincipal:  operatorPrincipal,
 			}
 
 			// Call createOrUpdateLease
@@ -128,6 +135,12 @@ func TestLeaseManager_CreateOrUpdateLease(t *testing.T) {
 			}
 			if *lease.Spec.LeaseDurationSeconds != 30 {
 				t.Errorf("lease duration = %v, want %v", *lease.Spec.LeaseDurationSeconds, 30)
+			}
+			if got := lease.Annotations[features.LeaseAnnotation]; got != admissionGatesJSON {
+				t.Errorf("admission gates = %q, want %q", got, admissionGatesJSON)
+			}
+			if got := lease.Annotations[OperatorPrincipalAnnotation]; got != operatorPrincipal {
+				t.Errorf("operator principal = %q, want %q", got, operatorPrincipal)
 			}
 
 			if lease.Spec.RenewTime == nil {
@@ -288,6 +301,55 @@ func TestLeaseManager_StartAndStop_CompleteLifecycle(t *testing.T) {
 	_, err = client.CoordinationV1().Leases(namespace).Get(ctx, LeaseName, metav1.GetOptions{})
 	if err == nil {
 		t.Error("lease should be deleted after Stop()")
+	}
+}
+
+func TestLeaderElectedLeaseManagerLeavesLeaseForHandoff(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	lm := &LeaseManager{
+		client:         client,
+		namespace:      testNamespace,
+		leaseDuration:  30 * time.Second,
+		renewInterval:  50 * time.Millisecond,
+		holderIdentity: "namespace-restricted-operator-" + testOperatorVersion,
+		stopCh:         make(chan struct{}),
+		maxFailures:    3,
+	}
+	runnable := WithLeaderElection(lm)
+	leaderRunnable, ok := runnable.(interface{ NeedLeaderElection() bool })
+	if !ok || !leaderRunnable.NeedLeaderElection() {
+		t.Fatal("lease manager must run only on the elected leader")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- runnable.Start(ctx)
+	}()
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for {
+		if _, err := client.CoordinationV1().Leases(testNamespace).Get(ctx, LeaseName, metav1.GetOptions{}); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("lease was not created")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Start() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("lease manager did not stop after context cancellation")
+	}
+
+	if _, err := client.CoordinationV1().Leases(testNamespace).Get(context.Background(), LeaseName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("lease must remain for leader handoff: %v", err)
 	}
 }
 

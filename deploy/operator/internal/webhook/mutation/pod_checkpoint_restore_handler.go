@@ -12,6 +12,7 @@ import (
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -23,7 +24,6 @@ import (
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/checkpoint"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
-	internalwebhook "github.com/ai-dynamo/dynamo/deploy/operator/internal/webhook"
 	snapshotprotocol "github.com/ai-dynamo/dynamo/deploy/snapshot/protocol"
 )
 
@@ -33,13 +33,25 @@ const (
 )
 
 type PodCheckpointRestoreMutator struct {
-	client ctrlclient.Client
-	config *configv1alpha1.OperatorConfiguration
-	scheme *runtime.Scheme
+	client         ctrlclient.Client
+	storage        configv1alpha1.CheckpointStorageConfiguration
+	seccompProfile string
+	resolver       features.Resolver
+	scheme         *runtime.Scheme
 }
 
-func NewPodCheckpointRestoreMutator(client ctrlclient.Client, config *configv1alpha1.OperatorConfiguration) *PodCheckpointRestoreMutator {
-	return &PodCheckpointRestoreMutator{client: client, config: config}
+func NewPodCheckpointRestoreMutator(
+	client ctrlclient.Client,
+	storage configv1alpha1.CheckpointStorageConfiguration,
+	seccompProfile string,
+	resolver features.Resolver,
+) *PodCheckpointRestoreMutator {
+	return &PodCheckpointRestoreMutator{
+		client:         client,
+		storage:        storage,
+		seccompProfile: seccompProfile,
+		resolver:       resolver,
+	}
 }
 
 func (h *PodCheckpointRestoreMutator) RegisterWithManager(mgr manager.Manager) error {
@@ -50,7 +62,7 @@ func (h *PodCheckpointRestoreMutator) RegisterWithManager(mgr manager.Manager) e
 	return nil
 }
 
-func (h *PodCheckpointRestoreMutator) Handle(ctx context.Context, req admission.Request) admission.Response {
+func (h *PodCheckpointRestoreMutator) Handle(ctx context.Context, req admission.Request) (response admission.Response) {
 	logger := log.FromContext(ctx).WithName(podCheckpointRestoreWebhookName)
 
 	// Restore injection changes pod spec fields that are only meaningful before
@@ -58,11 +70,12 @@ func (h *PodCheckpointRestoreMutator) Handle(ctx context.Context, req admission.
 	if req.Operation != admissionv1.Create {
 		return admission.Allowed("not a pod create")
 	}
-	if h.config == nil || !h.config.Checkpoint.Enabled {
+	gates, gateWarnings := h.resolver.ForNamespace(req.Namespace)
+	defer func() {
+		response.Warnings = append(gateWarnings, response.Warnings...)
+	}()
+	if !gates.Checkpoint {
 		return admission.Allowed("checkpoint disabled")
-	}
-	if excluded := internalwebhook.GetExcludedNamespaces(); excluded != nil && excluded.Contains(req.Namespace) {
-		return admission.Allowed("namespace excluded")
 	}
 	if h.client == nil {
 		logger.Info("checkpoint restore mutator is unavailable because client is nil; allowing pod unchanged")
@@ -148,7 +161,7 @@ func (h *PodCheckpointRestoreMutator) Handle(ctx context.Context, req admission.
 	if pod.Annotations == nil {
 		pod.Annotations = map[string]string{}
 	}
-	if err := checkpoint.ApplyRestorePodMetadataWithStorageConfig(pod.Labels, pod.Annotations, info, h.config.Checkpoint.Storage); err != nil {
+	if err := checkpoint.ApplyRestorePodMetadataWithStorageConfig(pod.Labels, pod.Annotations, info, h.storage); err != nil {
 		logger.Error(err, "checkpoint restore candidate not mutated because restore metadata could not be applied",
 			"namespace", podNamespace, "pod", pod.Name, "checkpoint", checkpointName)
 		return admission.Allowed("checkpoint restore metadata unavailable")
@@ -159,8 +172,8 @@ func (h *PodCheckpointRestoreMutator) Handle(ctx context.Context, req admission.
 		podNamespace,
 		&pod.Spec,
 		info,
-		h.config.Checkpoint.Storage,
-		h.config.Checkpoint.EffectiveSeccompProfile(),
+		h.storage,
+		h.seccompProfile,
 	); err != nil {
 		logger.Error(err, "checkpoint restore candidate not mutated because restore pod spec injection failed",
 			"namespace", podNamespace, "pod", pod.Name, "checkpoint", checkpointName)

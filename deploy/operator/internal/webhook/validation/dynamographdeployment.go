@@ -27,6 +27,7 @@ import (
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	internalwebhook "github.com/ai-dynamo/dynamo/deploy/operator/internal/webhook"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	authenticationv1 "k8s.io/api/authentication/v1"
@@ -41,19 +42,19 @@ import (
 
 // DynamoGraphDeploymentValidator validates v1beta1 DynamoGraphDeployment resources.
 type DynamoGraphDeploymentValidator struct {
-	mgr          ctrl.Manager
-	groveEnabled bool
+	mgr   ctrl.Manager
+	gates features.Gates
 }
 
 // NewDynamoGraphDeploymentValidator creates a validator for v1beta1 DynamoGraphDeployment.
 // mgr must not be nil.
 func NewDynamoGraphDeploymentValidator(
 	mgr ctrl.Manager,
-	groveEnabled bool,
+	gates features.Gates,
 ) *DynamoGraphDeploymentValidator {
 	return &DynamoGraphDeploymentValidator{
-		mgr:          mgr,
-		groveEnabled: groveEnabled,
+		mgr:   mgr,
+		gates: gates,
 	}
 }
 
@@ -61,9 +62,8 @@ func NewDynamoGraphDeploymentValidator(
 // API values and derived traversal state remain explicit validator arguments.
 type dynamoGraphDeploymentValidation struct {
 	sharedValidation
-	groveEnabled      bool
-	userInfo          *authenticationv1.UserInfo
-	operatorPrincipal string
+	userInfo           *authenticationv1.UserInfo
+	operatorPrincipals []string
 }
 
 type dynamoGraphDeploymentSpecValidationOptions struct {
@@ -80,8 +80,7 @@ func (v *DynamoGraphDeploymentValidator) Validate(
 	deployment *nvidiacomv1beta1.DynamoGraphDeployment,
 ) (admission.Warnings, error) {
 	validation := &dynamoGraphDeploymentValidation{
-		sharedValidation: sharedValidation{ctx: ctx, mgr: v.mgr},
-		groveEnabled:     v.groveEnabled,
+		sharedValidation: sharedValidation{ctx: ctx, mgr: v.mgr, gates: v.gates},
 	}
 
 	allErrs := validation.validateDynamoGraphDeployment(deployment)
@@ -102,13 +101,12 @@ func (v *DynamoGraphDeploymentValidator) ValidateUpdate(
 	oldDGD *nvidiacomv1beta1.DynamoGraphDeployment,
 	newDGD *nvidiacomv1beta1.DynamoGraphDeployment,
 	userInfo *authenticationv1.UserInfo,
-	operatorPrincipal string,
+	operatorPrincipals []string,
 ) (admission.Warnings, error) {
 	validation := &dynamoGraphDeploymentValidation{
-		sharedValidation:  sharedValidation{ctx: ctx, mgr: v.mgr},
-		groveEnabled:      v.groveEnabled,
-		userInfo:          userInfo,
-		operatorPrincipal: operatorPrincipal,
+		sharedValidation:   sharedValidation{ctx: ctx, mgr: v.mgr, gates: v.gates},
+		userInfo:           userInfo,
+		operatorPrincipals: operatorPrincipals,
 	}
 
 	allErrs := validation.validateDynamoGraphDeploymentUpdate(newDGD, oldDGD)
@@ -126,7 +124,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 		hasIntraPodFailover(&dgd.Spec),
 	)...)
 
-	grovePathway, grovePathwayRequirement := grovePathwayForDynamoGraphDeployment(v.groveEnabled, dgd)
+	grovePathway, grovePathwayRequirement := grovePathwayForDynamoGraphDeployment(v.gates.Grove, dgd)
 	specOpts := dynamoGraphDeploymentSpecValidationOptions{
 		dgdName:                 dgd.Name,
 		generation:              dgd.Generation,
@@ -533,7 +531,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpecUpdat
 		allErrs = append(allErrs, field.Forbidden(fldPath.Child("components"), detail))
 	}
 
-	canModifyReplicas := v.userInfo != nil && internalwebhook.CanModifyDGDReplicas(v.operatorPrincipal, *v.userInfo)
+	canModifyReplicas := v.userInfo != nil && internalwebhook.CanModifyDGDReplicas(v.operatorPrincipals, *v.userInfo)
 	componentsPath := fldPath.Child("components")
 	for i := range newSpec.Components {
 		newComponent := &newSpec.Components[i]

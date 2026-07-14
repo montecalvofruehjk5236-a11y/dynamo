@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -31,147 +32,93 @@ import (
 
 var webhookCommonLog = logf.Log.WithName("webhook-common")
 
-// ExcludedNamespacesChecker defines the interface for checking namespace exclusions
-// This matches controller_common.ExcludedNamespacesInterface to allow reuse of the
-// lease-based coordination mechanism.
-type ExcludedNamespacesChecker interface {
-	Contains(namespace string) bool
+var featureResolver features.Resolver
+
+// SetFeatureResolver sets the namespace-aware resolver consulted by admission webhooks.
+// It must be called before webhook handlers are registered.
+func SetFeatureResolver(resolver features.Resolver) {
+	featureResolver = resolver
 }
 
-// webhookExcludedNamespaces holds the excluded namespaces checker (usually leaseWatcher).
-// This is set by main.go and shared across admission handlers.
-var webhookExcludedNamespaces ExcludedNamespacesChecker
-
-// SetExcludedNamespaces sets the excluded namespaces checker for all webhooks.
-// This should be called from main.go before starting the webhook server.
-func SetExcludedNamespaces(checker ExcludedNamespacesChecker) {
-	webhookExcludedNamespaces = checker
+// FeatureResolver returns the feature resolver used by admission webhooks.
+func FeatureResolver() features.Resolver {
+	return featureResolver
 }
 
-// GetExcludedNamespaces returns the current excluded namespaces checker.
-func GetExcludedNamespaces() ExcludedNamespacesChecker {
-	return webhookExcludedNamespaces
+// FeatureAwareValidator supplies the effective namespace gates to a validator.
+type FeatureAwareValidator struct {
+	validator admission.CustomValidator
+	resolver  features.Resolver
 }
 
-// LeaseAwareValidator wraps a CustomValidator and adds lease-based namespace exclusion logic.
-// It checks if a namespace-restricted operator is managing the namespace (via active lease)
-// before delegating validation to the underlying validator.
-//
-// This implements the Decorator pattern to transparently add coordination logic without
-// modifying the actual validation implementations.
-type LeaseAwareValidator struct {
-	validator          admission.CustomValidator
-	excludedNamespaces ExcludedNamespacesChecker
-}
-
-// LeaseAwareDefaulter skips defaulting in namespaces owned by namespace-restricted operators.
-type LeaseAwareDefaulter struct {
-	defaulter          admission.Defaulter[runtime.Object]
-	excludedNamespaces ExcludedNamespacesChecker
-}
-
-// NewLeaseAwareValidator creates a new LeaseAwareValidator that wraps the given validator.
-// If excludedNamespaces is nil, the wrapper acts as a pass-through (no filtering).
-func NewLeaseAwareValidator(validator admission.CustomValidator, excludedNamespaces ExcludedNamespacesChecker) admission.CustomValidator {
-	if excludedNamespaces == nil {
-		// No exclusion logic needed, return validator as-is
-		return validator
-	}
-	return &LeaseAwareValidator{
-		validator:          validator,
-		excludedNamespaces: excludedNamespaces,
+// NewFeatureAwareValidator applies namespace gate overrides while always running
+// the cluster-wide validator.
+func NewFeatureAwareValidator(validator admission.CustomValidator, resolver features.Resolver) admission.CustomValidator {
+	return &FeatureAwareValidator{
+		validator: validator,
+		resolver:  resolver,
 	}
 }
 
-// NewLeaseAwareDefaulter creates a defaulter that skips namespaces claimed by a Lease.
-// If excludedNamespaces is nil, the defaulter is returned unchanged.
-func NewLeaseAwareDefaulter(defaulter admission.Defaulter[runtime.Object], excludedNamespaces ExcludedNamespacesChecker) admission.Defaulter[runtime.Object] {
-	if excludedNamespaces == nil {
-		return defaulter
-	}
-	return &LeaseAwareDefaulter{
-		defaulter:          defaulter,
-		excludedNamespaces: excludedNamespaces,
-	}
+// ValidateCreate implements admission.CustomValidator.
+func (v *FeatureAwareValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+	ctx, gateWarnings := v.contextFor(ctx, obj)
+	warnings, err := v.validator.ValidateCreate(ctx, obj)
+	return append(gateWarnings, warnings...), err
 }
 
-// ValidateCreate implements admission.CustomValidator
-func (v *LeaseAwareValidator) ValidateCreate(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
-	if shouldSkipAdmission(obj, v.excludedNamespaces) {
-		return nil, nil
-	}
-	return v.validator.ValidateCreate(ctx, obj)
+// ValidateUpdate implements admission.CustomValidator.
+func (v *FeatureAwareValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
+	ctx, gateWarnings := v.contextFor(ctx, newObj)
+	warnings, err := v.validator.ValidateUpdate(ctx, oldObj, newObj)
+	return append(gateWarnings, warnings...), err
 }
 
-// ValidateUpdate implements admission.CustomValidator
-func (v *LeaseAwareValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
-	if shouldSkipAdmission(newObj, v.excludedNamespaces) {
-		return nil, nil
-	}
-	return v.validator.ValidateUpdate(ctx, oldObj, newObj)
+// ValidateDelete implements admission.CustomValidator.
+func (v *FeatureAwareValidator) ValidateDelete(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
+	ctx, gateWarnings := v.contextFor(ctx, obj)
+	warnings, err := v.validator.ValidateDelete(ctx, obj)
+	return append(gateWarnings, warnings...), err
 }
 
-// ValidateDelete implements admission.CustomValidator
-func (v *LeaseAwareValidator) ValidateDelete(ctx context.Context, obj runtime.Object) (admission.Warnings, error) {
-	if shouldSkipAdmission(obj, v.excludedNamespaces) {
-		return nil, nil
+func (v *FeatureAwareValidator) contextFor(ctx context.Context, obj runtime.Object) (context.Context, admission.Warnings) {
+	if v.resolver == nil {
+		return features.WithGates(ctx, features.Gates{}), nil
 	}
-	return v.validator.ValidateDelete(ctx, obj)
-}
-
-// Default implements admission.CustomDefaulter.
-func (d *LeaseAwareDefaulter) Default(ctx context.Context, obj runtime.Object) error {
-	if shouldSkipAdmission(obj, d.excludedNamespaces) {
-		return nil
-	}
-	return d.defaulter.Default(ctx, obj)
-}
-
-func shouldSkipAdmission(obj runtime.Object, excludedNamespaces ExcludedNamespacesChecker) bool {
-	// Try to extract namespace from object using client.Object interface
+	namespace := ""
 	clientObj, ok := obj.(client.Object)
-	if !ok {
-		// If we can't determine the namespace, don't skip (fail-safe)
-		return false
+	if ok {
+		namespace = clientObj.GetNamespace()
 	}
-
-	namespace := clientObj.GetNamespace()
-	if excludedNamespaces.Contains(namespace) {
-		webhookCommonLog.Info("skipping admission - namespace has namespace-restricted operator",
-			"name", clientObj.GetName(),
-			"namespace", namespace,
-			"kind", obj.GetObjectKind().GroupVersionKind().Kind)
-		return true
-	}
-
-	return false
+	gates, warnings := v.resolver.ForNamespace(namespace)
+	return features.WithGates(ctx, gates), warnings
 }
 
 // CanModifyDGDReplicas checks if the request comes from a service account authorized
 // to modify DGD replicas when scaling adapter is enabled.
 //
-// operatorPrincipal is the full Kubernetes username
-// (system:serviceaccount:<namespace>:<name>) of the operator's own service account,
-// auto-detected at startup via the Kubernetes Downward API. It may be empty if
-// the Downward API env vars were not set.
+// operatorPrincipals are full Kubernetes usernames
+// (system:serviceaccount:<namespace>:<name>) of authorized operator service accounts.
 //
 // Authorization is checked in two ways:
-//  1. Exact match against operatorPrincipal.
+//  1. Exact match against an operator principal.
 //  2. Name-only match for the planner SA, which the operator creates in every DGD
 //     namespace with a well-known constant name. Because the namespace is only known
 //     at runtime, it cannot be enumerated statically.
-func CanModifyDGDReplicas(operatorPrincipal string, userInfo authenticationv1.UserInfo) bool {
+func CanModifyDGDReplicas(operatorPrincipals []string, userInfo authenticationv1.UserInfo) bool {
 	username := userInfo.Username
 
 	if !strings.HasPrefix(username, "system:serviceaccount:") {
 		return false
 	}
 
-	if operatorPrincipal != "" && username == operatorPrincipal {
-		webhookCommonLog.V(1).Info("allowing DGD replicas modification",
-			"username", username,
-			"matchType", "operatorPrincipal")
-		return true
+	for _, operatorPrincipal := range operatorPrincipals {
+		if operatorPrincipal != "" && username == operatorPrincipal {
+			webhookCommonLog.V(1).Info("allowing DGD replicas modification",
+				"username", username,
+				"matchType", "operatorPrincipal")
+			return true
+		}
 	}
 
 	parts := strings.Split(username, ":")

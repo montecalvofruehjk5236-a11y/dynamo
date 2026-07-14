@@ -403,7 +403,7 @@ func (sr *PodSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			handler.EnqueueRequestsFromMapFunc(podSnapshotContentToPodSnapshot),
 			builder.WithPredicates(podSnapshotContentEventFilter(sr.Config, sr.RuntimeConfig)),
 		).
-		Complete(sr)
+		Complete(commonController.WithNamespaceExclusion(sr, sr.RuntimeConfig))
 }
 
 // podSnapshotContentEventFilter admits PodSnapshotContent events by the namespace of the bound

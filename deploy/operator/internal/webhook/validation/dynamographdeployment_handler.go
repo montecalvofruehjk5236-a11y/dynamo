@@ -24,6 +24,7 @@ import (
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/observability"
 	internalwebhook "github.com/ai-dynamo/dynamo/deploy/operator/internal/webhook"
 	authenticationv1 "k8s.io/api/authentication/v1"
@@ -42,12 +43,18 @@ const (
 	dynamoGraphDeploymentV1Beta1WebhookPath  = "/validate/nvidia.com/v1beta1/dynamographdeployments"
 )
 
+// NamespaceOperatorPrincipalResolver resolves the active namespaced operator's
+// Kubernetes username for a namespace.
+type NamespaceOperatorPrincipalResolver interface {
+	OperatorPrincipal(namespace string) (string, bool)
+}
+
 // DynamoGraphDeploymentHandler is a handler for validating DynamoGraphDeployment resources.
 // It is a thin wrapper around DynamoGraphDeploymentValidator.
 type DynamoGraphDeploymentHandler struct {
-	mgr               manager.Manager
-	operatorPrincipal string
-	groveEnabled      bool
+	mgr                         manager.Manager
+	operatorPrincipal           string
+	namespaceOperatorPrincipals NamespaceOperatorPrincipalResolver
 }
 
 // dynamoGraphDeploymentV1Alpha1Handler keeps the previous endpoint available
@@ -59,14 +66,16 @@ type dynamoGraphDeploymentV1Alpha1Handler struct {
 
 // NewDynamoGraphDeploymentHandler creates a new handler for DynamoGraphDeployment Webhook.
 // mgr must not be nil.
-// operatorPrincipal is the full Kubernetes SA username of the operator, used to authorize
-// replica changes on scaling-adapter-enabled components (#7656).
-// groveEnabled reflects the operator's runtime Grove configuration.
-func NewDynamoGraphDeploymentHandler(mgr manager.Manager, operatorPrincipal string, groveEnabled bool) *DynamoGraphDeploymentHandler {
+// operatorPrincipal is the full Kubernetes SA username of the cluster-wide operator.
+func NewDynamoGraphDeploymentHandler(
+	mgr manager.Manager,
+	operatorPrincipal string,
+	namespaceOperatorPrincipals NamespaceOperatorPrincipalResolver,
+) *DynamoGraphDeploymentHandler {
 	return &DynamoGraphDeploymentHandler{
-		mgr:               mgr,
-		operatorPrincipal: operatorPrincipal,
-		groveEnabled:      groveEnabled,
+		mgr:                         mgr,
+		operatorPrincipal:           operatorPrincipal,
+		namespaceOperatorPrincipals: namespaceOperatorPrincipals,
 	}
 }
 
@@ -94,7 +103,7 @@ func (h *DynamoGraphDeploymentHandler) validateCreate(
 	logger.Info("validate create", "name", deployment.Name, "namespace", deployment.Namespace)
 
 	// Create validator with manager for API group detection and perform validation
-	validator := NewDynamoGraphDeploymentValidator(h.mgr, h.groveEnabled)
+	validator := NewDynamoGraphDeploymentValidator(h.mgr, features.MustFromContext(ctx))
 	return validator.Validate(ctx, deployment)
 }
 
@@ -133,7 +142,7 @@ func (h *DynamoGraphDeploymentHandler) validateUpdate(
 	}
 
 	// Create validator with manager for API group detection and perform validation.
-	validator := NewDynamoGraphDeploymentValidator(h.mgr, h.groveEnabled)
+	validator := NewDynamoGraphDeploymentValidator(h.mgr, features.MustFromContext(ctx))
 	warnings, err := validator.Validate(ctx, newDeployment)
 	if err != nil {
 		return warnings, err
@@ -149,8 +158,15 @@ func (h *DynamoGraphDeploymentHandler) validateUpdate(
 		userInfo = &req.UserInfo
 	}
 
+	operatorPrincipals := []string{h.operatorPrincipal}
+	if h.namespaceOperatorPrincipals != nil {
+		if principal, found := h.namespaceOperatorPrincipals.OperatorPrincipal(newDeployment.Namespace); found {
+			operatorPrincipals = append(operatorPrincipals, principal)
+		}
+	}
+
 	// Validate stateful rules (immutability + replicas protection)
-	updateWarnings, err := validator.ValidateUpdate(ctx, oldDeployment, newDeployment, userInfo, h.operatorPrincipal)
+	updateWarnings, err := validator.ValidateUpdate(ctx, oldDeployment, newDeployment, userInfo, operatorPrincipals)
 	if err != nil {
 		username := "<unknown>"
 		if userInfo != nil {
@@ -193,7 +209,7 @@ func (h *DynamoGraphDeploymentHandler) validateDelete(
 }
 
 // RegisterWithManager registers the webhook with the manager.
-// The handler is automatically wrapped with LeaseAwareValidator to add namespace exclusion logic
+// The handler is automatically wrapped with FeatureAwareValidator to resolve namespace gates
 // and ObservedValidator to add metrics collection.
 func (h *DynamoGraphDeploymentHandler) RegisterWithManager(mgr manager.Manager) error {
 	h.registerWithManager(
@@ -221,11 +237,11 @@ func (h *DynamoGraphDeploymentHandler) registerWithManager(
 	path string,
 	validator admission.CustomValidator,
 ) {
-	// Wrap the handler with lease-aware logic for cluster-wide coordination
-	leaseAwareValidator := internalwebhook.NewLeaseAwareValidator(validator, internalwebhook.GetExcludedNamespaces())
+	// Wrap the handler with namespace-aware feature resolution.
+	featureAwareValidator := internalwebhook.NewFeatureAwareValidator(validator, internalwebhook.FeatureResolver())
 
 	// Wrap with metrics collection
-	observedValidator := observability.NewObservedValidator(leaseAwareValidator, consts.ResourceTypeDynamoGraphDeployment)
+	observedValidator := observability.NewObservedValidator(featureAwareValidator, consts.ResourceTypeDynamoGraphDeployment)
 
 	webhook := admission.
 		WithCustomValidator(mgr.GetScheme(), object, observedValidator).

@@ -43,23 +43,28 @@ The Dynamo Platform Helm chart deploys the complete Dynamo Kubernetes Platform i
 
 ### Webhooks are now mandatory (v1.0.0+)
 
-The `webhook.enabled` Helm value has been removed. Admission webhooks are now a required component of the operator and cannot be disabled. This change aligns with the upcoming addition of CRD conversion webhooks, which are mandatory for multi-version API support.
+The `webhook.enabled` Helm value has been removed. Admission webhooks are required on the
+cluster-wide operator and cannot be disabled. Namespaced operators serve no webhooks;
+conversion, defaulting, mutation, and validation remain cluster-wide.
 
 No action is required for most upgrades — the operator's built-in cert-controller automatically generates and rotates TLS certificates at startup. If you use cert-manager or externally managed certificates, ensure your existing configuration is correct before upgrading.
 
 ---
 
-## ⚠️ Important: Cluster-Wide and Namespace-Restricted Deployment
+## ⚠️ DEVELOPMENT AND TESTING ONLY: Namespace-Restricted Deployment
 
 Deploy one cluster-wide operator per cluster. It owns the Custom Resource Definitions (CRDs),
 conversion webhook, and conversion certificate authority (CA).
 
 > [!WARNING]
 > Namespace-restricted mode is only for development and testing. It is not supported for production.
+>
+> Always pass `--skip-crds`. Helm processes the chart's `crds/` directory before rendering
+> templates, so the chart cannot detect a missing flag.
 
-A namespace-restricted operator owns reconciliation, validation, and mutation only in its target
-namespace. Its Lease makes the cluster-wide operator skip that namespace. Install it alongside an
-existing cluster-wide operator with CRD management disabled:
+A namespace-restricted operator reconciles only its target namespace and serves no webhooks. Its
+Lease makes the cluster-wide reconcilers skip that namespace and provides feature gates to global
+admission. Install it alongside an existing cluster-wide operator with CRD management disabled:
 
 ```bash
 helm install dynamo-test dynamo-platform-${RELEASE_VERSION}.tgz \

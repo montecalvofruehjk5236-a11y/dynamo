@@ -25,7 +25,7 @@ tests:
       - failedTemplate:
           errorPattern: "namespaceRestriction.enabled=true is incompatible with upgradeCRD=true"
 
-  - it: omits crd-apply but retains admission serving in namespace-restricted mode
+  - it: omits crd-apply and webhook serving in namespaced mode
     template: charts/dynamo-operator/templates/deployment.yaml
     set:
       dynamo-operator.namespaceRestriction.enabled: true
@@ -36,15 +36,18 @@ tests:
         documentSelector:
           path: kind
           value: Deployment
-      - equal:
-          path: spec.template.spec.containers[0].ports[1].name
-          value: webhook-server
+      - notExists:
+          path: spec.template.spec.containers[0].ports[1]
         documentSelector:
           path: kind
           value: Deployment
-      - equal:
-          path: spec.template.spec.containers[0].volumeMounts[1].name
-          value: cert
+      - notExists:
+          path: spec.template.spec.containers[0].volumeMounts[1]
+        documentSelector:
+          path: kind
+          value: Deployment
+      - notExists:
+          path: spec.template.spec.volumes[1]
         documentSelector:
           path: kind
           value: Deployment

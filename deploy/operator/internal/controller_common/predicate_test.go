@@ -47,7 +47,7 @@ func TestNamespaceAllowed(t *testing.T) {
 		{name: "restricted mode admits matching namespace", restricted: "prod", namespace: "prod", want: true},
 		{name: "restricted mode drops mismatched namespace", restricted: "prod", namespace: "other", want: false},
 		{name: "restricted mode drops empty namespace", restricted: "prod", namespace: "", want: false},
-		{name: "cluster-wide drops excluded namespace", excluded: []string{"banned"}, namespace: "banned", want: false},
+		{name: "cluster-wide queues excluded namespace", excluded: []string{"banned"}, namespace: "banned", want: true},
 		{name: "cluster-wide drops ephemeral namespace", namespace: "ci-ephemeral-1", want: false},
 		{name: "cluster-wide admits normal namespace", namespace: "prod", want: true},
 	}

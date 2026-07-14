@@ -7,66 +7,82 @@ package webhook
 
 import (
 	"context"
+	"slices"
 	"testing"
 
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
-type testExcludedNamespaces map[string]bool
+type staticGateResolver map[string]features.Gates
 
-func (e testExcludedNamespaces) Contains(namespace string) bool {
-	return e[namespace]
+func (s staticGateResolver) ForNamespace(namespace string) (features.Gates, []string) {
+	gates, found := s[namespace]
+	if !found {
+		return gates, nil
+	}
+	return gates, []string{"resolver warning"}
 }
 
-type countingDefaulter struct {
-	calls int
+type recordingValidator struct {
+	gates []features.Gates
 }
 
-func (d *countingDefaulter) Default(context.Context, runtime.Object) error {
-	d.calls++
-	return nil
+func (v *recordingValidator) validate(ctx context.Context) (admission.Warnings, error) {
+	v.gates = append(v.gates, features.MustFromContext(ctx))
+	return admission.Warnings{"validator warning"}, nil
 }
 
-func TestLeaseAwareDefaulter(t *testing.T) {
-	defaulter := &countingDefaulter{}
-	wrapped := NewLeaseAwareDefaulter(defaulter, testExcludedNamespaces{"claimed": true})
-
-	if err := wrapped.Default(context.Background(), &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "claimed"},
-	}); err != nil {
-		t.Fatalf("defaulting excluded namespace: %v", err)
-	}
-	if defaulter.calls != 0 {
-		t.Fatalf("excluded namespace called defaulter %d times, want 0", defaulter.calls)
-	}
-
-	if err := wrapped.Default(context.Background(), &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "unclaimed"},
-	}); err != nil {
-		t.Fatalf("defaulting unclaimed namespace: %v", err)
-	}
-	if defaulter.calls != 1 {
-		t.Fatalf("unclaimed namespace called defaulter %d times, want 1", defaulter.calls)
-	}
+func (v *recordingValidator) ValidateCreate(ctx context.Context, _ runtime.Object) (admission.Warnings, error) {
+	return v.validate(ctx)
 }
 
-func TestLeaseAwareDefaulterWithoutChecker(t *testing.T) {
-	defaulter := &countingDefaulter{}
-	wrapped := NewLeaseAwareDefaulter(defaulter, nil)
-	if wrapped != defaulter {
-		t.Fatal("defaulter without a checker should be returned unchanged")
+func (v *recordingValidator) ValidateUpdate(ctx context.Context, _, _ runtime.Object) (admission.Warnings, error) {
+	return v.validate(ctx)
+}
+
+func (v *recordingValidator) ValidateDelete(ctx context.Context, _ runtime.Object) (admission.Warnings, error) {
+	return v.validate(ctx)
+}
+
+func TestFeatureAwareValidator(t *testing.T) {
+	recording := &recordingValidator{}
+	validator := NewFeatureAwareValidator(recording, staticGateResolver{
+		"claimed": {Grove: true},
+	})
+	claimed := &corev1.ConfigMap{}
+	claimed.Namespace = "claimed"
+	calls := []func() (admission.Warnings, error){
+		func() (admission.Warnings, error) { return validator.ValidateCreate(context.Background(), claimed) },
+		func() (admission.Warnings, error) {
+			return validator.ValidateUpdate(context.Background(), &corev1.ConfigMap{}, claimed)
+		},
+		func() (admission.Warnings, error) { return validator.ValidateDelete(context.Background(), claimed) },
+	}
+
+	for _, call := range calls {
+		warnings, err := call()
+		if err != nil || !slices.Equal(warnings, admission.Warnings{"resolver warning", "validator warning"}) {
+			t.Fatalf("validation = %v, %v", warnings, err)
+		}
+	}
+	for _, gates := range recording.gates {
+		if !gates.Grove {
+			t.Fatalf("validator received gates %#v, want Grove enabled", gates)
+		}
 	}
 }
 
 func TestCanModifyDGDReplicas(t *testing.T) {
 	tests := []struct {
-		name          string
-		principal     string
-		username      string
-		expectAllowed bool
+		name               string
+		principal          string
+		namespacePrincipal string
+		username           string
+		expectAllowed      bool
 	}{
 		{
 			name:          "operator SA with standard Helm release (dynamo-platform)",
@@ -85,6 +101,13 @@ func TestCanModifyDGDReplicas(t *testing.T) {
 			principal:     "system:serviceaccount:custom-ns:my-release-controller-manager",
 			username:      "system:serviceaccount:custom-ns:my-release-controller-manager",
 			expectAllowed: true,
+		},
+		{
+			name:               "active namespaced operator SA",
+			principal:          "system:serviceaccount:dynamo-system:dynamo-operator-controller-manager",
+			namespacePrincipal: "system:serviceaccount:tenant-a:dev-operator-controller-manager",
+			username:           "system:serviceaccount:tenant-a:dev-operator-controller-manager",
+			expectAllowed:      true,
 		},
 		{
 			name:          "operator SA wrong namespace is rejected",
@@ -139,7 +162,7 @@ func TestCanModifyDGDReplicas(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			userInfo := authenticationv1.UserInfo{Username: tt.username}
-			got := CanModifyDGDReplicas(tt.principal, userInfo)
+			got := CanModifyDGDReplicas([]string{tt.principal, tt.namespacePrincipal}, userInfo)
 			if got != tt.expectAllowed {
 				t.Errorf("CanModifyDGDReplicas() = %v, want %v", got, tt.expectAllowed)
 			}

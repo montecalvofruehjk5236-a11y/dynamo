@@ -30,6 +30,7 @@ import (
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
@@ -56,6 +57,13 @@ const (
 
 const sglangBackendFramework = "sglang"
 
+type staticNamespaceOperatorPrincipals map[string]string
+
+func (p staticNamespaceOperatorPrincipals) OperatorPrincipal(namespace string) (string, bool) {
+	principal, found := p[namespace]
+	return principal, found
+}
+
 func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	requestValidators := requestValidatorsFromCRD(t, "nvidia.com_dynamographdeployments.yaml")
 	defaultManager := newGroveTopologyTestManager(t, newTestClusterTopology())
@@ -66,15 +74,15 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	tooLongComponentName := boundaryComponentName + "x"
 
 	tests := []struct {
-		name          string
-		deployment    runtime.Object
-		oldDeployment runtime.Object
-		mutateRequest func(*testing.T, map[string]any) // mutates the source-version request map
-		manager       ctrl.Manager                     // supplies webhook dependencies
-		groveDisabled bool                             // disables the configured Grove pathway
-		environment   map[string]string                // sets process environment for the case
-		userInfo      *authenticationv1.UserInfo       // supplies the admission request identity
-		operator      string                           // sets the configured operator principal
+		name                        string
+		deployment                  runtime.Object
+		oldDeployment               runtime.Object
+		mutateRequest               func(*testing.T, map[string]any) // mutates the source-version request map
+		manager                     ctrl.Manager                     // supplies webhook dependencies
+		groveDisabled               bool                             // disables the configured Grove pathway
+		userInfo                    *authenticationv1.UserInfo       // supplies the admission request identity
+		operator                    string                           // sets the configured operator principal
+		namespaceOperatorPrincipals NamespaceOperatorPrincipalResolver
 
 		wantSchemaErr   string
 		wantCELErr      string
@@ -720,8 +728,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			},
 		},
 		{
-			name:        "GMS snapshot combination requires env gate",
-			environment: map[string]string{consts.DynamoOperatorAllowGMSSnapshotEnvVar: ""},
+			name: "GMS snapshot combination requires feature gate",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
 				enableBetaIntraPodGMS(worker)
@@ -1525,6 +1532,24 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			},
 			operator: dgdAdmissionOperator,
 		},
+		{
+			name: "active namespaced operator can change scaling-adapter-owned replicas",
+			oldDeployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
+				worker.ScalingAdapter = &nvidiacomv1beta1.ScalingAdapter{}
+				worker.Replicas = k8sptr.To(int32(2))
+			}),
+			deployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
+				worker.ScalingAdapter = &nvidiacomv1beta1.ScalingAdapter{}
+				worker.Replicas = k8sptr.To(int32(3))
+			}),
+			userInfo: &authenticationv1.UserInfo{
+				Username: "system:serviceaccount:default:dev-operator",
+			},
+			operator: dgdAdmissionOperator,
+			namespaceOperatorPrincipals: staticNamespaceOperatorPrincipals{
+				"default": "system:serviceaccount:default:dev-operator",
+			},
+		},
 
 		// Backend and restart updates.
 		{
@@ -1650,9 +1675,6 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			for name, value := range tt.environment {
-				t.Setenv(name, value)
-			}
 			current := admissionUnstructured(t, tt.deployment)
 			if tt.mutateRequest != nil {
 				tt.mutateRequest(t, current)
@@ -1691,13 +1713,12 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			if manager == nil {
 				manager = defaultManager
 			}
-			handler := NewDynamoGraphDeploymentHandler(manager, tt.operator, !tt.groveDisabled)
-			ctx := dgdAdmissionContextWithUserInfo(
+			handler := NewDynamoGraphDeploymentHandler(manager, tt.operator, tt.namespaceOperatorPrincipals)
+			ctx := features.WithGates(dgdAdmissionContextWithUserInfo(
 				dgdAdmissionOperation(tt.oldDeployment),
 				nvidiacomv1beta1.DynamoGraphDeploymentGVK,
 				tt.userInfo,
-			)
-
+			), features.Gates{Grove: !tt.groveDisabled})
 			var (
 				warnings []string
 				err      error
@@ -1722,7 +1743,7 @@ func TestDynamoGraphDeploymentConversionFailureIsFatal(t *testing.T) {
 	dgd := newBetaDGDForValidation()
 	dgd.Spec.Components = append(dgd.Spec.Components, dgd.Spec.Components[0])
 
-	validator := newDynamoGraphDeploymentTestValidator(t, true)
+	validator := newDynamoGraphDeploymentTestValidator(t, features.Gates{Grove: true})
 	_, err := validator.Validate(context.Background(), dgd)
 	if err == nil || !strings.Contains(err.Error(), "failed to reconstruct compatibility view") {
 		t.Fatalf("Validate() error = %v, want fatal conversion error", err)
@@ -2043,9 +2064,9 @@ func (m *fakeManager) GetConfig() *rest.Config              { return m.config }
 func (m *fakeManager) GetScheme() *runtime.Scheme           { return m.scheme }
 func (m *fakeManager) GetWebhookServer() ctrlwebhook.Server { return m.webhookServer }
 
-func newDynamoGraphDeploymentTestValidator(t *testing.T, groveEnabled bool) *DynamoGraphDeploymentValidator {
+func newDynamoGraphDeploymentTestValidator(t *testing.T, gates features.Gates) *DynamoGraphDeploymentValidator {
 	t.Helper()
-	return NewDynamoGraphDeploymentValidator(newGroveTopologyTestManager(t), groveEnabled)
+	return NewDynamoGraphDeploymentValidator(newGroveTopologyTestManager(t), gates)
 }
 
 func newGroveTopologyTestManager(t *testing.T, objects ...runtime.Object) ctrl.Manager {

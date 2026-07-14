@@ -148,9 +148,11 @@ webhook:
 #### Namespace Filtering
 
 User-configured webhook namespace filtering is not supported. Helm rejects a non-empty
-`webhook.namespaceSelector` value. The cluster-wide webhook configurations cover every namespace,
-while namespace-restricted webhook configurations use a Helm-generated selector for their target
-namespace. The cluster-wide handlers skip namespaces claimed by an active ownership Lease.
+`webhook.namespaceSelector` because global defaulting, mutation, validation, and conversion
+must not be scoped by user policy.
+
+Namespace-restricted operators do not create webhook configurations. The global validating
+webhook reads their effective feature gates from the namespace reconciliation Lease.
 
 ---
 
@@ -323,76 +325,28 @@ helm install dynamo-platform . -n <namespace> -f values.yaml
 ## Development and Test Multi-Operator Deployments
 
 > [!WARNING]
-> Namespace-restricted and multi-operator configurations are only for development and testing.
-> They are not supported for production. Use one cluster-wide operator in production.
+> Namespace-restricted and multi-operator configurations are only for development and testing. They are not supported for production. Use a single cluster-wide operator in production.
 
-The operator can run one cluster-wide instance and namespace-restricted instances using a
-Lease-based ownership mechanism.
+The cluster-wide operator always serves conversion, defaulting, mutation, and validation. A
+namespaced operator serves no webhooks. Its Lease named `dynamo-operator-namespace-scope` changes
+two behaviors for the Lease namespace:
 
-### Scenario
+- Cluster-wide reconcilers hold queued requests until the Lease expires.
+- Cluster-wide admission uses the complete feature-gate snapshot from the Lease.
 
-```text
-Cluster:
-├─ Operator A (cluster-wide, namespace: platform-system)
-│  └─ Skips reconciliation and admission in team-a
-└─ Operator B (namespace-restricted, namespace: team-a)
-   └─ Reconciles, validates, and mutates only team-a
-```
+The Lease annotation `nvidia.com/dynamo-operator-admission-feature-gates` contains the snapshot.
+Known values override the cluster-wide gates in either direction. Unknown values produce an
+admission warning and are ignored. Custom Resource Definition (CRD) schema and Common Expression
+Language (CEL) validation continue to apply.
 
-### How It Works
+The Lease remains during leader handoff so a successor can renew it. If no successor takes over,
+the Lease expires and cluster-wide reconciliation resumes. Global admission continues throughout.
 
-1. The namespace-restricted operator creates a Lease named `dynamo-operator-namespace-scope`.
-2. The cluster-wide operator skips reconciliation, validation, and mutation for that namespace.
-3. The namespace-restricted operator's webhook configurations select only its target namespace.
-4. Each operator manages the certificate and CA bundles for its own admission configurations.
-5. Only the cluster-wide operator updates CRDs, conversion service references, and conversion CA bundles.
+Checkpoint restore mutation uses the namespace's `checkpoint` gate. Its storage and seccomp
+settings still come from the cluster-wide operator.
 
-### Deployment Example
-
-```bash
-# 1. Deploy the cluster-wide operator
-helm install platform-operator dynamo-platform -n platform-system
-
-# 2. Deploy a namespace-restricted operator for team-a
-helm install team-a-operator dynamo-platform \
-  -n team-a \
-  --skip-crds \
-  --set dynamo-operator.namespaceRestriction.enabled=true \
-  --set dynamo-operator.upgradeCRD=false
-```
-
-### ValidatingWebhookConfiguration Naming
-
-The webhook configuration name reflects the deployment mode:
-
-- **Cluster-wide**: `<release>-validating`
-- **Namespace-restricted**: `<release>-validating-<namespace>`
-
-Example:
-
-```bash
-# Cluster-wide
-platform-operator-validating
-
-# Namespace-restricted (team-a)
-team-a-operator-validating-team-a
-```
-
-Helm fixes every webhook in the namespace-restricted configurations to the target namespace. Do not
-set `webhook.namespaceSelector` manually.
-
-### Lease Health
-
-After you uninstall the namespace-restricted release, its webhook configurations are removed and
-its Lease expires. Cluster-wide reconciliation and admission then resume for the namespace. If only
-the operator Pod is unhealthy, its webhook configurations remain and can block admission according
-to `failurePolicy` until the release recovers or is uninstalled.
-
-Run the same operator version in parallel whenever possible. The cluster-wide operator should be
-the same version or newer and must provide the newest APIs. A newer namespaced controller is
-acceptable for development when it remains compatible with the installed CRDs.
-Install every operator Helm release in a separate namespace so each release owns a distinct
-admission certificate and webhook configuration set.
+See [Dynamo Operator](dynamo-operator.md) for the development/test installation procedure,
+including the required `--skip-crds` option.
 
 ---
 
@@ -417,7 +371,7 @@ kubectl get validatingwebhookconfiguration <name> -o yaml
 # Verify:
 # - caBundle is present and non-empty
 # - clientConfig.service points to correct service
-# - webhooks[].namespaceSelector is absent for cluster-wide admission or matches the target namespace
+# - webhooks[].namespaceSelector is absent
 ```
 
 3. **Verify webhook service exists**:
