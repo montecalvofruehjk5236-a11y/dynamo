@@ -967,6 +967,15 @@ class NativePlannerBase:
         self._set_if_observed(pm.estimated_ttft_ms, diag.estimated_ttft_ms)
         self._set_if_observed(pm.estimated_itl_ms, diag.estimated_itl_ms)
 
+        if diag.perf_model_observations_prefill is not None:
+            pm.perf_model_observations_prefill.set(diag.perf_model_observations_prefill)
+        if diag.perf_model_observations_decode is not None:
+            pm.perf_model_observations_decode.set(diag.perf_model_observations_decode)
+        if diag.perf_model_ready_prefill is not None:
+            pm.perf_model_ready_prefill.set(1 if diag.perf_model_ready_prefill else 0)
+        if diag.perf_model_ready_decode is not None:
+            pm.perf_model_ready_decode.set(1 if diag.perf_model_ready_decode else 0)
+
         if tick.run_load_scaling:
             pm.load_scaling_decision.state(diag.load_decision_reason or "unset")
 
