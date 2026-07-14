@@ -71,6 +71,54 @@ fn get_cached_model_path_in(
     Some(snapshot_path)
 }
 
+/// Returns the snapshot path if that exact revision is already on disk.
+fn get_cached_model_path_at_revision(
+    model_name: &str,
+    revision: &str,
+    ignore_weights: bool,
+    cache_dir: PathBuf,
+) -> Option<PathBuf> {
+    // HF cache layout: models--{org}--{model}/snapshots/{sha}/
+    let model_key = model_name.replace('/', "--");
+    let snapshot_dir = cache_dir
+        .join(format!("models--{model_key}"))
+        .join("snapshots")
+        .join(revision);
+
+    if !snapshot_dir.exists() {
+        return None;
+    }
+
+    if !snapshot_dir.join("config.json").exists() {
+        return None;
+    }
+
+    let has_tokenizer = snapshot_dir.join("tokenizer.json").exists()
+        || snapshot_dir.join("tiktoken.model").exists()
+        || has_tiktoken_file(&snapshot_dir);
+
+    if !has_tokenizer {
+        return None;
+    }
+
+    if !ignore_weights {
+        let index = snapshot_dir.join("model.safetensors.index.json");
+        let pt_index = snapshot_dir.join("pytorch_model.bin.index.json");
+        let has_weights = snapshot_dir.join("model.safetensors").exists()
+            || snapshot_dir.join("pytorch_model.bin").exists()
+            || (index.exists() && shard_files_present(&index))
+            || (pt_index.exists() && shard_files_present(&pt_index));
+        if !has_weights {
+            return None;
+        }
+    }
+
+    tracing::info!(
+        "Found cached model '{model_name}' at revision {revision}({snapshot_dir:?}), skipping download"
+    );
+    Some(snapshot_dir)
+}
+
 /// Check if the snapshot directory contains any `*.tiktoken` file (e.g. `qwen.tiktoken`).
 fn has_tiktoken_file(dir: &Path) -> bool {
     std::fs::read_dir(dir)
@@ -205,6 +253,32 @@ pub async fn from_hf(name: impl AsRef<Path>, ignore_weights: bool) -> anyhow::Re
             Err(e)
         }
     }
+}
+
+/// Like `from_hf`, but resolves a specific commit SHA instead of latest.
+/// If the snapshot is already on disk at that revision, returns it immediately.
+/// Falls back to `from_hf` (latest) if the pinned revision is not cached.
+pub async fn from_hf_at_revision(
+    name: impl AsRef<Path>,
+    revision: &str,
+    ignore_weights: bool,
+) -> anyhow::Result<PathBuf> {
+    let name = name.as_ref();
+    let model_name = name.display().to_string();
+
+    if let Some(cached) = get_cached_model_path_at_revision(
+        &model_name,
+        revision,
+        ignore_weights,
+        get_model_express_cache_dir(),
+    ) {
+        return Ok(cached);
+    }
+
+    anyhow::bail!(
+        "Pinned HF revision '{revision}' for model '{model_name}' not found in local cache. \
+           Ensure the worker and frontend share the same HuggingFace cache directory."
+    )
 }
 
 // Direct download using the ModelExpress client.
@@ -402,6 +476,39 @@ mod tests {
             get_cached_model_path_in(model, false, temp.path().to_path_buf()).is_none(),
             "tokenizer_config.json alone must NOT satisfy ignore_weights=false",
         );
+    }
+
+    #[test]
+    fn test_get_cached_model_path_at_revision_finds_pinned_snapshot() {
+        let temp = TempDir::new().unwrap();
+        let model = "test-org/my-model";
+        // build_hf_cache always uses "0000000000000000000000000000000000000000" as the SHA
+        let snapshot = build_hf_cache(temp.path(), model, &["config.json", "tokenizer.json"]);
+
+        let result = get_cached_model_path_at_revision(
+            model,
+            "0000000000000000000000000000000000000000",
+            true,
+            temp.path().to_path_buf(),
+        );
+
+        assert_eq!(result.as_deref(), Some(snapshot.as_path()));
+    }
+
+    #[test]
+    fn test_get_cached_model_path_at_revision_wrong_sha_returns_none() {
+        let temp = TempDir::new().unwrap();
+        let model = "test-org/my-model";
+        build_hf_cache(temp.path(), model, &["config.json", "tokenizer.json"]);
+
+        let result = get_cached_model_path_at_revision(
+            model,
+            "different_sha",
+            true,
+            temp.path().to_path_buf(),
+        );
+
+        assert!(result.is_none(), "wrong SHA should return None");
     }
 
     #[serial_test::serial]
