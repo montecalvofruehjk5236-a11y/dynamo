@@ -3,8 +3,8 @@
 
 """Unit tests for dynamo.vllm.multimodal_utils.vision_encoder_backend.
 
-Pin the author-facing contract surface: the ``Preprocessed`` carrier (item +
-scalar cost, no bucket_key), the hardcoded ``image_token_id`` attribute, the
+Pin the author-facing contract surface: the ``Preprocessed`` carrier (item,
+scalar cost, and optional graph-compatibility key), the hardcoded ``image_token_id`` attribute, the
 no-device ``build`` signature, and that the ABC cannot be instantiated without
 the required methods.
 """
@@ -66,9 +66,14 @@ def test_preprocessed_cost_defaults_to_1():
     assert Preprocessed(item="x").cost == 1
 
 
-def test_preprocessed_has_no_bucket_key():
-    # Batching is one-dimensional (scalar cost only) — there is no bucket_key.
-    assert not hasattr(Preprocessed(item="x"), "bucket_key")
+def test_preprocessed_bucket_key_is_optional_and_hashable():
+    assert Preprocessed(item="x").bucket_key is None
+    assert Preprocessed(item="x", bucket_key=("image", 1, 18, 18)).bucket_key == (
+        "image",
+        1,
+        18,
+        18,
+    )
 
 
 def test_abc_cannot_be_instantiated():

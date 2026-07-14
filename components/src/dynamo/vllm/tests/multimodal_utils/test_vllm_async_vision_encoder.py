@@ -9,7 +9,10 @@ returns one tensor per raw; the preprocess barrier fails a request atomically
 a missing/invalid hardcoded image_token_id and reaps its thread.
 """
 
+import asyncio
+import math
 import threading
+from contextlib import suppress
 
 import pytest
 import torch
@@ -158,21 +161,88 @@ def test_shutdown_is_idempotent():
     assert enc._pool is None
 
 
+def test_shutdown_does_not_make_encoder_reloadable():
+    enc = AsyncVisionEncoder(_FakeBackend())
+    enc.load("m")
+    enc.shutdown()
+
+    with pytest.raises(RuntimeError, match="called twice"):
+        enc.load("m")
+
+
+async def test_shutdown_waits_for_preprocess_before_backend_close():
+    class _BlockingPreprocess(_FakeBackend):
+        def __init__(self):
+            super().__init__()
+            self.preprocess_entered = threading.Event()
+            self.preprocess_release = threading.Event()
+            self.preprocess_active = False
+            self.close_overlapped_preprocess = False
+
+        def preprocess(self, raw):
+            self.preprocess_active = True
+            self.preprocess_entered.set()
+            self.preprocess_release.wait(timeout=5)
+            self.preprocess_active = False
+            return Preprocessed(item=raw, cost=1)
+
+        def close(self):
+            self.close_overlapped_preprocess = self.preprocess_active
+            super().close()
+
+    be = _BlockingPreprocess()
+    enc = AsyncVisionEncoder(be)
+    enc.load("m")
+    encode_task = asyncio.create_task(enc.encode(["image"]))
+    try:
+        for _ in range(200):
+            if be.preprocess_entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert be.preprocess_entered.is_set()
+
+        shutdown_task = asyncio.create_task(asyncio.to_thread(enc.shutdown))
+        await asyncio.sleep(0.05)
+        assert be.closed is False
+
+        be.preprocess_release.set()
+        await shutdown_task
+        with suppress(RuntimeError):
+            await encode_task
+        assert be.closed is True
+        assert be.close_overlapped_preprocess is False
+    finally:
+        be.preprocess_release.set()
+        if not encode_task.done():
+            encode_task.cancel()
+        enc.shutdown()
+
+
 def test_load_fails_fast_on_build_error_and_reaps_threads():
     class _BadBuild(_FakeBackend):
+        def __init__(self):
+            super().__init__()
+            self.build_calls = 0
+
         def build(self, model_id):
+            self.build_calls += 1
             raise RuntimeError("build failed")
 
-    enc = AsyncVisionEncoder(_BadBuild())
+    backend = _BadBuild()
+    enc = AsyncVisionEncoder(backend)
     with pytest.raises(RuntimeError, match="build failed"):
         enc.load("m")
     assert enc._batcher is None
     assert enc._pool is None
 
+    with pytest.raises(RuntimeError, match="called twice"):
+        enc.load("m")
+    assert backend.build_calls == 1
+
 
 def test_load_fails_fast_on_missing_image_token_id():
     class _NoTokenId(_FakeBackend):
-        image_token_id = None  # author forgot to hardcode it
+        image_token_id = None  # type: ignore[assignment]  # forgot to hardcode it
 
     enc = AsyncVisionEncoder(_NoTokenId())
     with pytest.raises(ValueError, match="image_token_id"):
@@ -256,6 +326,24 @@ def test_driver_override_to_zero_with_overriding_backend_raises():
 def test_preprocess_concurrency_rejects_negative():
     with pytest.raises(ValueError, match="preprocess_concurrency"):
         AsyncVisionEncoder(_FakeBackend(), preprocess_concurrency=-1)
+
+
+@pytest.mark.parametrize("queue_wait_ms", [-1.0, math.inf, math.nan])
+def test_queue_wait_rejects_negative_or_nonfinite(queue_wait_ms):
+    with pytest.raises(ValueError, match="queue_wait_ms"):
+        AsyncVisionEncoder(_FakeBackend(), queue_wait_ms=queue_wait_ms)
+
+
+def test_positive_queue_wait_requires_graph_buckets():
+    with pytest.raises(ValueError, match="requires CUDA graph buckets"):
+        AsyncVisionEncoder(_FakeBackend(), queue_wait_ms=1)
+
+
+def test_positive_queue_wait_accepts_graph_backend():
+    class _GraphBackend(_FakeBackend):
+        buckets = (1, 2, 4, 8)
+
+    AsyncVisionEncoder(_GraphBackend(), queue_wait_ms=1)
 
 
 def test_load_bad_batch_cost_fails_without_spawning_pool():
