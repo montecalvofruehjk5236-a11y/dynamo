@@ -253,10 +253,27 @@ production topics apply:
 
 | Concern | Why it matters | Section |
 |---|---|---|
+| Image and model provenance | Containers, model repositories, tokenizers, and remote model code execute inside the serving workload. | [Model and Image Trust](#production-detail-model-and-image-trust) |
 | Model startup is slow or the model is gated | Avoid repeated downloads and pass `HF_TOKEN` cleanly. | [Model Caching](#production-detail-model-caching) |
 | Traffic changes over time | Planner can scale prefill/decode replicas at runtime. | [Planner](#production-detail-planner) |
 | The model spans nodes or uses disaggregated serving | Grove/LWS and RDMA affect scheduling and KV transfer. | [Multinode and RDMA](#production-detail-multinode-and-rdma) |
 | You need a specific inference engine | Backend choice affects MoE support, thorough profiling, and distributed behavior. | [Backend Selection](#production-detail-backend-selection) |
+
+## Production Detail: Model and Image Trust
+
+Treat runtime images, model repositories, tokenizers, and custom model code as executable dependencies. Use
+supported [Dynamo release artifacts](../reference/release-artifacts.md), pin production images by digest, and pin
+remote models to an immutable commit or revision. Control who can replace artifacts in registries, object storage,
+and persistent volumes.
+
+Some Hugging Face models ship custom Python referenced by the `auto_map` field in `config.json`. vLLM and SGLang
+require `--trust-remote-code` to load these models; enabling it permits model-supplied code to execute in the serving
+process.
+
+Generated worker arguments can already contain `--trust-remote-code`, including arguments supplied by model-specific
+configuration generation. The flag permits code execution; its presence does not record who approved that execution.
+Before deploying a remote model, inspect the complete generated worker arguments and pin the model to an immutable
+revision. For DGDR deployments, follow the [Remote Model Code](dgdr.md#remote-model-code) review workflow.
 
 ## Production Detail: Model Caching
 
