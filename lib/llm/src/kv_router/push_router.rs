@@ -20,6 +20,7 @@ use crate::{
     kv_router::{KvRouter, metrics::RouterRequestMetrics},
     preprocessor::PreprocessedRequest,
     protocols::common::{
+        FinishReason,
         llm_backend::LLMEngineOutput,
         timing::{RequestPhase, RoutingData},
     },
@@ -121,16 +122,9 @@ impl KvPushRouter {
 
         match selection_result {
             Some(result) => result,
-            None => {
-                if !is_query_only && let Err(error) = self.chooser.free(&context_id).await {
-                    tracing::warn!(
-                        request_id = %context_id,
-                        %error,
-                        "Failed to free scheduler state after cancellation during worker selection"
-                    );
-                }
-                Err(cancelled_error(&context_id))
-            }
+            // Dropping selection_future drops its AdmissionLease. The scheduler actor owns
+            // rollback if selection reached queueing or booking; otherwise there is no state.
+            None => Err(cancelled_error(&context_id)),
         }
     }
 
@@ -211,6 +205,8 @@ impl KvPushRouter {
             context_id.clone(),
             request,
             selection.scheduler_tracked,
+            selection.request_progress.take(),
+            selection.admission_lease.take(),
         );
 
         let record_result: Result<(), Error> = async {
@@ -340,7 +336,7 @@ impl KvPushRouter {
             }
         };
 
-        guard.mark_dispatched();
+        guard.mark_dispatched().await;
         let stream_context = response_stream.context();
         let context_for_monitoring = stream_context.clone();
         let wrapped_stream = Box::pin(async_stream::stream! {
@@ -350,26 +346,35 @@ impl KvPushRouter {
             let stopped = context_for_monitoring.stopped();
             tokio::pin!(stopped);
 
-            loop {
+            let mut failed = false;
+            let completed = loop {
                 tokio::select! {
                     biased;
 
                     _ = &mut stopped => {
                         tracing::debug!("Request {context_id} cancelled, ending stream");
-                        break;
+                        break false;
                     }
 
                     item = response_stream.next() => {
                         let Some(item) = item else {
-                            break;
+                            break true;
                         };
+                        failed |= response_item_failed(&item);
                         guard.on_item(&item).await;
+                        if !failed && response_item_completed(&item) {
+                            guard.mark_completed_terminal();
+                        }
                         yield item;
                     }
                 }
-            }
+            };
 
-            guard.finish().await;
+            if completed && !failed {
+                guard.finish().await;
+            } else {
+                guard.abort().await;
+            }
         });
         Ok(ResponseStream::new(wrapped_stream, stream_context))
     }
@@ -608,6 +613,26 @@ impl DirectRoutingRouter {
     }
 }
 
+fn response_item_failed(item: &Annotated<LLMEngineOutput>) -> bool {
+    item.error.is_some()
+        || item.event.as_deref() == Some("error")
+        || item
+            .data
+            .as_ref()
+            .and_then(|data| data.finish_reason.as_ref())
+            .is_some_and(|reason| {
+                matches!(reason, FinishReason::Error(_) | FinishReason::Cancelled)
+            })
+}
+
+fn response_item_completed(item: &Annotated<LLMEngineOutput>) -> bool {
+    !response_item_failed(item)
+        && item
+            .data
+            .as_ref()
+            .is_some_and(|data| data.finish_reason.is_some())
+}
+
 #[async_trait]
 impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
     for DirectRoutingRouter
@@ -652,6 +677,38 @@ mod tests {
             .output_options(Default::default())
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn response_item_failed_includes_typed_terminal_failures() {
+        let mut output = LLMEngineOutput::default();
+        assert!(!response_item_failed(&Annotated::from_data(output.clone())));
+
+        output.finish_reason = Some(FinishReason::Error("decode failed".to_string()));
+        assert!(response_item_failed(&Annotated::from_data(output.clone())));
+
+        output.finish_reason = Some(FinishReason::Cancelled);
+        assert!(response_item_failed(&Annotated::from_data(output.clone())));
+
+        output.finish_reason = Some(FinishReason::Length);
+        assert!(!response_item_failed(&Annotated::from_data(output)));
+    }
+
+    #[test]
+    fn response_item_completed_requires_successful_terminal_reason() {
+        for reason in [FinishReason::Stop, FinishReason::EoS, FinishReason::Length] {
+            let output = LLMEngineOutput {
+                finish_reason: Some(reason),
+                ..Default::default()
+            };
+            assert!(response_item_completed(&Annotated::from_data(output)));
+        }
+
+        let output = LLMEngineOutput {
+            finish_reason: Some(FinishReason::Error("decode failed".to_string())),
+            ..Default::default()
+        };
+        assert!(!response_item_completed(&Annotated::from_data(output)));
     }
 
     async fn router(session_affinity_ttl: Option<Duration>) -> (KvPushRouter, Runtime) {
