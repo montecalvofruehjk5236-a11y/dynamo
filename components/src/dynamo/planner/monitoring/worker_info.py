@@ -15,7 +15,7 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Optional, Sequence, Union
 
 from dynamo.planner.config.backend_components import WORKER_COMPONENT_NAMES
 from dynamo.planner.config.defaults import SubComponentType
@@ -98,6 +98,7 @@ def resolve_worker_info(
     connector: Any = None,
     config_model_name: str = "",
     no_operation: bool = False,
+    decode_component_name: Optional[Union[str, Sequence[str]]] = None,
 ) -> tuple[WorkerInfo, WorkerInfo]:
     """Build WorkerInfo for prefill/decode and resolve model name.
 
@@ -108,6 +109,10 @@ def resolve_worker_info(
     The resolved model name is written into both WorkerInfo objects so callers
     can read it from either ``prefill_info.model_name`` or
     ``decode_info.model_name``.
+
+    ``decode_component_name`` is the explicit DGD component name for the
+    decode-role fallback resolution (needed for aggregated DGDs whose single
+    worker is ``type: worker`` and thus never matches the DECODE role by type).
 
     Returns:
         (prefill_worker_info, decode_worker_info)
@@ -122,7 +127,9 @@ def resolve_worker_info(
         if require_prefill:
             prefill_info = connector.get_worker_info(SubComponentType.PREFILL, backend)
         if require_decode:
-            decode_info = connector.get_worker_info(SubComponentType.DECODE, backend)
+            decode_info = connector.get_worker_info(
+                SubComponentType.DECODE, backend, component_name=decode_component_name
+            )
     else:
         if require_prefill:
             prefill_info = build_worker_info_from_defaults(
@@ -170,6 +177,7 @@ def resolve_worker_info(
             model_name = connector.get_model_name(
                 require_prefill=require_prefill,
                 require_decode=require_decode,
+                decode_component_name=decode_component_name,
             )
             logger.info(f"Detected model name from DGD container args: {model_name}")
         elif config_model_name:

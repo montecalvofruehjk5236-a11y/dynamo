@@ -16,7 +16,7 @@
 import json
 import logging
 import os
-from typing import Optional
+from typing import Optional, Sequence, Union
 
 from dynamo.planner.config.defaults import SubComponentType, TargetReplica
 from dynamo.planner.connectors.base import PlannerConnector
@@ -201,7 +201,7 @@ class KubernetesConnector(PlannerConnector):
     async def validate_deployment(
         self,
         prefill_component_name: Optional[str] = None,
-        decode_component_name: Optional[str] = None,
+        decode_component_name: Optional[Union[str, Sequence[str]]] = None,
         require_prefill: bool = True,
         require_decode: bool = True,
     ):
@@ -242,6 +242,8 @@ class KubernetesConnector(PlannerConnector):
                 deployment,
                 require_prefill=require_prefill,
                 require_decode=require_decode,
+                prefill_component_name=prefill_component_name,
+                decode_component_name=decode_component_name,
             )
         except PlannerError as e:
             errors.append(str(e))
@@ -255,6 +257,8 @@ class KubernetesConnector(PlannerConnector):
         deployment: Optional[dict] = None,
         require_prefill: bool = True,
         require_decode: bool = True,
+        prefill_component_name: Optional[str] = None,
+        decode_component_name: Optional[Union[str, Sequence[str]]] = None,
     ) -> str:
         """Get the model name from the deployment"""
         try:
@@ -271,12 +275,14 @@ class KubernetesConnector(PlannerConnector):
                 prefill_service = get_component_from_type_or_name(
                     deployment,
                     SubComponentType.PREFILL,
+                    component_name=prefill_component_name,
                 )
                 prefill_model_name = prefill_service.get_model_name()
             if require_decode:
                 decode_service = get_component_from_type_or_name(
                     deployment,
                     SubComponentType.DECODE,
+                    component_name=decode_component_name,
                 )
                 decode_model_name = decode_service.get_model_name()
 
@@ -321,6 +327,8 @@ class KubernetesConnector(PlannerConnector):
         deployment: Optional[dict] = None,
         require_prefill: bool = True,
         require_decode: bool = True,
+        prefill_component_name: Optional[str] = None,
+        decode_component_name: Optional[Union[str, Sequence[str]]] = None,
     ) -> tuple[int, int]:
         """Get the GPU counts for prefill and decode components from the deployment.
 
@@ -328,6 +336,11 @@ class KubernetesConnector(PlannerConnector):
             deployment: Optional deployment dict, fetched if not provided
             require_prefill: Whether to require a prefill component
             require_decode: Whether to require a decode component
+            prefill_component_name: Explicit DGD component name fallback for
+                the prefill role
+            decode_component_name: Explicit DGD component name (or ordered
+                candidates) fallback for the decode role, needed for
+                aggregated ``type: worker`` DGDs
 
         Returns:
             Tuple of (prefill_gpu_count, decode_gpu_count)
@@ -347,6 +360,7 @@ class KubernetesConnector(PlannerConnector):
                 prefill_service = get_component_from_type_or_name(
                     deployment,
                     SubComponentType.PREFILL,
+                    component_name=prefill_component_name,
                 )
                 prefill_gpu_count = prefill_service.get_gpu_count()
             except (PlannerError, ValueError) as e:
@@ -357,6 +371,7 @@ class KubernetesConnector(PlannerConnector):
                 decode_service = get_component_from_type_or_name(
                     deployment,
                     SubComponentType.DECODE,
+                    component_name=decode_component_name,
                 )
                 decode_gpu_count = decode_service.get_gpu_count()
             except (PlannerError, ValueError) as e:
@@ -463,7 +478,10 @@ class KubernetesConnector(PlannerConnector):
         return entries
 
     def _resolve_dgd_service(
-        self, sub_component_type: SubComponentType, backend: str
+        self,
+        sub_component_type: SubComponentType,
+        backend: str,
+        component_name: Optional[Union[str, Sequence[str]]] = None,
     ) -> tuple[Optional[str], str]:
         """Return (dgd_service_name, component_name_for_filter).
 
@@ -490,7 +508,9 @@ class KubernetesConnector(PlannerConnector):
         expected_component = defaults.component_name or ""
         try:
             deployment = self.kube_api.get_graph_deployment(self.graph_deployment_name)
-            service = get_component_from_type_or_name(deployment, sub_component_type)
+            service = get_component_from_type_or_name(
+                deployment, sub_component_type, component_name=component_name
+            )
             user_component = service.get_component_name_from_endpoint_arg()
             if user_component:
                 expected_component = user_component
@@ -502,16 +522,20 @@ class KubernetesConnector(PlannerConnector):
         self,
         sub_component_type: SubComponentType,
         backend: str = "vllm",
+        component_name: Optional[Union[str, Sequence[str]]] = None,
     ) -> WorkerInfo:
         """Get WorkerInfo for a sub-component, trying MDC first, then fallbacks.
 
         Args:
             sub_component_type: PREFILL or DECODE
             backend: Backend framework name (for default fallback)
+            component_name: Explicit DGD component name for the fallback
+                resolution path when no component matches the role by type
+                (e.g. aggregated DGDs whose single worker is ``type: worker``)
         """
         entries = self._extract_mdc_entries()
         dgd_service_name, expected_component = self._resolve_dgd_service(
-            sub_component_type, backend
+            sub_component_type, backend, component_name=component_name
         )
 
         def _dgd_model_name() -> Optional[str]:
@@ -520,7 +544,7 @@ class KubernetesConnector(PlannerConnector):
                     self.graph_deployment_name
                 )
                 service = get_component_from_type_or_name(
-                    deployment, sub_component_type
+                    deployment, sub_component_type, component_name=component_name
                 )
                 return service.get_model_name()
             except PlannerError:

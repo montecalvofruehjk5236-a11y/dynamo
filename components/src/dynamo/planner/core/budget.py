@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Iterable
+from typing import Iterable, Optional, Sequence, Union
 
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.errors import DeploymentValidationError
@@ -294,6 +294,8 @@ def _initialize_gpu_counts(
     connector,
     require_prefill: bool,
     require_decode: bool,
+    prefill_component_name: Optional[str] = None,
+    decode_component_name: Optional[Union[str, Sequence[str]]] = None,
 ) -> None:
     """Initialize GPU counts from DGD (Kubernetes) or config (virtual).
 
@@ -310,6 +312,8 @@ def _initialize_gpu_counts(
             prefill_gpu, decode_gpu = connector.get_gpu_counts(
                 require_prefill=require_prefill,
                 require_decode=require_decode,
+                prefill_component_name=prefill_component_name,
+                decode_component_name=decode_component_name,
             )
             config.prefill_engine_num_gpu = prefill_gpu
             config.decode_engine_num_gpu = decode_gpu

@@ -302,18 +302,20 @@ class NativePlannerBase:
             await self.connector._async_init()
 
         defaults = WORKER_COMPONENT_NAMES.get(self.config.backend)
+        prefill_component_name = (
+            defaults.prefill_worker_k8s_name
+            if self.require_prefill and defaults
+            else None
+        )
+        decode_component_name = (
+            self._decode_worker_k8s_name(defaults)
+            if self.require_decode and defaults
+            else None
+        )
         logger.info("Validating deployment...")
         await self.connector.validate_deployment(
-            prefill_component_name=(
-                defaults.prefill_worker_k8s_name
-                if self.require_prefill and defaults
-                else None
-            ),
-            decode_component_name=(
-                defaults.decode_worker_k8s_name
-                if self.require_decode and defaults
-                else None
-            ),
+            prefill_component_name=prefill_component_name,
+            decode_component_name=decode_component_name,
             require_prefill=self.require_prefill,
             require_decode=self.require_decode,
         )
@@ -323,6 +325,8 @@ class NativePlannerBase:
             self.connector,
             require_prefill=self.require_prefill,
             require_decode=self.require_decode,
+            prefill_component_name=prefill_component_name,
+            decode_component_name=decode_component_name,
         )
         await self.connector.wait_for_deployment_ready(include_planner=False)
         await self._refresh_runtime_namespace()
@@ -367,6 +371,26 @@ class NativePlannerBase:
             except Exception as e:
                 logger.error(f"Failed to start live dashboard: {e}")
 
+    def _decode_worker_k8s_name(self, defaults) -> Optional[Union[str, tuple]]:
+        """Explicit-name fallback for decode-role resolution.
+
+        Aggregated (mode=agg) DGDs declare a single worker labelled
+        ``type: worker``, which never matches the DECODE role by type, and
+        the recipes name it inconsistently: ``agg_worker_k8s_name``
+        (``VllmWorker`` in agg_failover/agg_gms and profiler-generated DGDs)
+        or ``decode_worker_k8s_name`` (``VllmDecodeWorker`` in agg/agg_router;
+        SGLang/TRT-LLM agg recipes use their decode names throughout).  Return
+        both as ordered candidates for the explicit-name resolution path.
+        """
+        if defaults is None:
+            return None
+        if self.config.mode == "agg":
+            agg_name = getattr(defaults, "agg_worker_k8s_name", None)
+            if agg_name and agg_name != defaults.decode_worker_k8s_name:
+                return (agg_name, defaults.decode_worker_k8s_name)
+            return defaults.decode_worker_k8s_name
+        return defaults.decode_worker_k8s_name
+
     async def _init_worker_info(self) -> None:
         connector = getattr(self, "connector", None)
         self.prefill_worker_info, self.decode_worker_info = resolve_worker_info(
@@ -376,6 +400,9 @@ class NativePlannerBase:
             connector=connector,
             config_model_name=getattr(self.config, "model_name", ""),
             no_operation=False,
+            decode_component_name=self._decode_worker_k8s_name(
+                WORKER_COMPONENT_NAMES.get(self.config.backend)
+            ),
         )
         self.model_name = (
             self.decode_worker_info.model_name or self.prefill_worker_info.model_name
@@ -492,7 +519,17 @@ class NativePlannerBase:
             if worker_info.max_num_batched_tokens is not None:
                 continue
             try:
-                fresh = self.connector.get_worker_info(sub_type, self.config.backend)
+                fresh = self.connector.get_worker_info(
+                    sub_type,
+                    self.config.backend,
+                    component_name=(
+                        self._decode_worker_k8s_name(
+                            WORKER_COMPONENT_NAMES.get(self.config.backend)
+                        )
+                        if sub_type == SubComponentType.DECODE
+                        else None
+                    ),
+                )
             except Exception as e:
                 logger.debug(
                     f"get_worker_info refresh for {sub_type.value} failed: {e}"
@@ -978,9 +1015,11 @@ class NativePlannerBase:
         # independently-scheduled PREDICT plugin).
         self._set_if_observed(
             pm.predicted_requests_per_second,
-            diag.predicted_num_req / interval
-            if diag.predicted_num_req is not None and interval > 0
-            else None,
+            (
+                diag.predicted_num_req / interval
+                if diag.predicted_num_req is not None and interval > 0
+                else None
+            ),
         )
         self._set_if_observed(pm.predicted_input_sequence_tokens, diag.predicted_isl)
         self._set_if_observed(pm.predicted_output_sequence_tokens, diag.predicted_osl)

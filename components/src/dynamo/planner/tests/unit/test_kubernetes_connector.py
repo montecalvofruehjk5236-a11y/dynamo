@@ -1418,3 +1418,115 @@ def test_service_get_component_name_from_endpoint_arg_missing_value():
         service=_component("VllmPrefillWorker", args=["--endpoint"]),
     )
     assert service.get_component_name_from_endpoint_arg() is None
+
+
+# Tests for aggregated (mode=agg) DGD resolution via explicit component name.
+#
+# Aggregated v1beta1 DGDs declare a single worker labelled ``type: worker``
+# (see examples/backends/*/deploy/v1beta1/agg*.yaml) named
+# ``agg_worker_k8s_name`` (``VllmWorker`` for vLLM). ``type: worker`` never
+# matches the DECODE role, so resolution must fall through to the explicit
+# component name -- and the explicit name must be the agg one; passing
+# ``decode_worker_k8s_name`` (``VllmDecodeWorker``) finds nothing (#11491).
+
+
+def _agg_deployment(model="Qwen/Qwen3-8B"):
+    return _deployment(
+        _component("Frontend", "frontend", replicas=1),
+        _component("VllmWorker", "worker", replicas=2, args=["--model", model]),
+    )
+
+
+@pytest.mark.asyncio
+async def test_validate_deployment_agg_worker_via_agg_component_name(
+    kubernetes_connector, mock_kube_api
+):
+    mock_kube_api.get_graph_deployment.return_value = _agg_deployment()
+
+    await kubernetes_connector.validate_deployment(
+        decode_component_name="VllmWorker",
+        require_prefill=False,
+        require_decode=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_validate_deployment_agg_worker_with_decode_name_fails(
+    kubernetes_connector, mock_kube_api
+):
+    """The pre-#11491 call shape: passing decode_worker_k8s_name finds nothing."""
+    mock_kube_api.get_graph_deployment.return_value = _agg_deployment()
+
+    with pytest.raises(DeploymentValidationError):
+        await kubernetes_connector.validate_deployment(
+            decode_component_name="VllmDecodeWorker",
+            require_prefill=False,
+            require_decode=True,
+        )
+
+
+def test_resolve_dgd_service_agg_worker_needs_component_name(
+    kubernetes_connector, mock_kube_api
+):
+    mock_kube_api.get_graph_deployment.return_value = _agg_deployment()
+
+    # Type-only resolution fails: the single worker is ``type: worker``.
+    dgd_service_name, _ = kubernetes_connector._resolve_dgd_service(
+        SubComponentType.DECODE, backend="vllm"
+    )
+    assert dgd_service_name is None
+
+    # The explicit agg name falls through to the generic worker.
+    dgd_service_name, expected_component = kubernetes_connector._resolve_dgd_service(
+        SubComponentType.DECODE, backend="vllm", component_name="VllmWorker"
+    )
+    assert dgd_service_name == "VllmWorker"
+    assert expected_component == "backend"
+
+
+def test_get_model_name_agg_worker_via_component_name(
+    kubernetes_connector, mock_kube_api
+):
+    mock_kube_api.get_graph_deployment.return_value = _agg_deployment(model="agg-model")
+
+    model_name = kubernetes_connector.get_model_name(
+        require_prefill=False,
+        require_decode=True,
+        decode_component_name="VllmWorker",
+    )
+    assert model_name == "agg-model"
+
+
+def test_get_component_candidates_cover_both_agg_naming_conventions():
+    """vLLM agg recipes are split between two worker names: agg_failover /
+    agg_gms (and profiler-generated DGDs) use ``VllmWorker`` while agg /
+    agg_router / agg_kvbm use ``VllmDecodeWorker``. The ordered candidate
+    list must resolve both shapes."""
+    for worker_name in ("VllmWorker", "VllmDecodeWorker"):
+        deployment = _deployment(
+            _component("Frontend", "frontend", replicas=1),
+            _component(worker_name, "worker", replicas=2),
+        )
+        service = get_component_from_type_or_name(
+            deployment,
+            SubComponentType.DECODE,
+            component_name=("VllmWorker", "VllmDecodeWorker"),
+        )
+        assert service.name == worker_name
+
+
+def test_get_gpu_counts_agg_worker_via_component_name(
+    kubernetes_connector, mock_kube_api
+):
+    deployment = _deployment(
+        _component("Frontend", "frontend", replicas=1),
+        _component("VllmWorker", "worker", replicas=2, gpu=4),
+    )
+    mock_kube_api.get_graph_deployment.return_value = deployment
+
+    prefill, decode = kubernetes_connector.get_gpu_counts(
+        require_prefill=False,
+        require_decode=True,
+        decode_component_name=("VllmWorker", "VllmDecodeWorker"),
+    )
+    assert (prefill, decode) == (0, 4)
