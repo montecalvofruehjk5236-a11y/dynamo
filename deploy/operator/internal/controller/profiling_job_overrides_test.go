@@ -28,6 +28,8 @@ import (
 	"k8s.io/utils/ptr"
 )
 
+const profilerEntrypoint = "python"
+
 func baseJob() *batchv1.Job {
 	return &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
@@ -56,7 +58,7 @@ func baseJob() *batchv1.Job {
 						{
 							Name:    "profiler",
 							Image:   "profiler:latest",
-							Command: []string{"python", "-m", "dynamo.profiler"},
+							Command: []string{profilerEntrypoint, "-m", "dynamo.profiler"},
 							Env: []corev1.EnvVar{
 								{Name: "OUTPUT_DIR", Value: "/output"},
 							},
@@ -926,7 +928,7 @@ func TestApplyProfilingJobOverrides_CommandAndArgsPreserved(t *testing.T) {
 		},
 	})
 	c := job.Spec.Template.Spec.Containers[0]
-	if len(c.Command) == 0 || c.Command[0] != "python" {
+	if len(c.Command) == 0 || c.Command[0] != profilerEntrypoint {
 		t.Error("command was unexpectedly overwritten")
 	}
 }
@@ -950,6 +952,100 @@ func TestApplyProfilingJobOverrides_SidecarUntouched(t *testing.T) {
 	}
 	if job.Spec.Template.Spec.Containers[1].Image != "busybox:latest" {
 		t.Error("sidecar image was modified")
+	}
+}
+
+func TestApplyProfilingJobOverrides_OutputCopierImage(t *testing.T) {
+	job := baseJob()
+	job.Spec.Template.Spec.Containers[1].Command = []string{"/bin/sh", "-c"}
+	job.Spec.Template.Spec.Containers[1].Args = []string{"echo sidecar-script"}
+	applyProfilingJobOverrides(job, &batchv1.JobSpec{
+		Template: corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{
+						Name:  ContainerNameOutputCopier,
+						Image: "internal-registry/kubectl:1.29",
+					},
+				},
+			},
+		},
+	})
+	sidecar := job.Spec.Template.Spec.Containers[1]
+	if sidecar.Image != "internal-registry/kubectl:1.29" {
+		t.Errorf("expected output-copier image override, got %s", sidecar.Image)
+	}
+	if len(sidecar.Command) == 0 || sidecar.Command[0] != "/bin/sh" {
+		t.Error("output-copier command was unexpectedly overwritten")
+	}
+	if len(sidecar.Args) == 0 || sidecar.Args[0] != "echo sidecar-script" {
+		t.Error("output-copier args were unexpectedly overwritten")
+	}
+}
+
+func TestApplyProfilingJobOverrides_OutputCopierDoesNotOverrideProfiler(t *testing.T) {
+	job := baseJob()
+	applyProfilingJobOverrides(job, &batchv1.JobSpec{
+		Template: corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{
+						Name:  ContainerNameOutputCopier,
+						Image: "internal-registry/kubectl:1.29",
+					},
+				},
+			},
+		},
+	})
+	if job.Spec.Template.Spec.Containers[0].Image != "profiler:latest" {
+		t.Errorf("profiler image should be unchanged, got %s", job.Spec.Template.Spec.Containers[0].Image)
+	}
+}
+
+func TestApplyProfilingJobOverrides_NamedProfilerAndOutputCopierOverrides(t *testing.T) {
+	job := baseJob()
+	job.Spec.Template.Spec.Containers[1].Command = []string{"/bin/sh", "-c"}
+	job.Spec.Template.Spec.Containers[1].Args = []string{"echo sidecar-script"}
+	applyProfilingJobOverrides(job, &batchv1.JobSpec{
+		Template: corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{
+						Name:  ContainerNameOutputCopier,
+						Image: "internal-registry/kubectl:1.29",
+					},
+					{
+						Name:  ContainerNameProfiler,
+						Image: "custom-profiler:v3",
+					},
+				},
+			},
+		},
+	})
+
+	profiler := findContainer(job.Spec.Template.Spec.Containers, ContainerNameProfiler)
+	if profiler == nil {
+		t.Fatal("profiler container not found")
+	}
+	if profiler.Image != "custom-profiler:v3" {
+		t.Errorf("profiler image: want custom-profiler:v3, got %s", profiler.Image)
+	}
+	if len(profiler.Command) == 0 || profiler.Command[0] != profilerEntrypoint {
+		t.Error("profiler command was unexpectedly overwritten")
+	}
+
+	sidecar := findContainer(job.Spec.Template.Spec.Containers, ContainerNameOutputCopier)
+	if sidecar == nil {
+		t.Fatal("output-copier container not found")
+	}
+	if sidecar.Image != "internal-registry/kubectl:1.29" {
+		t.Errorf("output-copier image: want internal-registry/kubectl:1.29, got %s", sidecar.Image)
+	}
+	if len(sidecar.Command) == 0 || sidecar.Command[0] != "/bin/sh" {
+		t.Error("output-copier command was unexpectedly overwritten")
+	}
+	if len(sidecar.Args) == 0 || sidecar.Args[0] != "echo sidecar-script" {
+		t.Error("output-copier args were unexpectedly overwritten")
 	}
 }
 
@@ -1034,7 +1130,7 @@ func TestApplyProfilingJobOverrides_Combined(t *testing.T) {
 	if profiler.Image != "profiler:v2" {
 		t.Errorf("image: want profiler:v2, got %s", profiler.Image)
 	}
-	if profiler.Command[0] != "python" {
+	if profiler.Command[0] != profilerEntrypoint {
 		t.Error("command was overwritten")
 	}
 	if profiler.Resources.Limits.Cpu().String() != "8" {
